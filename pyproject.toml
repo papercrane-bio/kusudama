@@ -12,6 +12,7 @@ dependencies = []
 
 [project.optional-dependencies]
 tui = ["textual>=8.0.0"]
+harbor = ["harbor>=0.25.0"]
 bio = [
     "numpy",
     "pandas",

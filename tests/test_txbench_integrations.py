@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from txbench import backends, cli, harness, mcp_server, plugin
+from txbench import backends, cli, harbor_agent, harness, mcp_server, plugin
 
 try:
     from txbench import tui
@@ -697,6 +697,104 @@ class TuiClickThroughTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.35)
             with self.assertRaises(ProcessLookupError):
                 os.kill(grandchild_pid, 0)
+
+
+class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
+    def test_build_harbor_instruction_preserves_original_and_parses_recon(self):
+        base = "Analyze /app/data/assay.csv and write /app/answer.txt."
+        self.assertEqual(harbor_agent.build_harbor_instruction(base), base)
+
+        enriched = harbor_agent.build_harbor_instruction(
+            PROMPT,
+            recon_report={"total_files": 2, "image_count": 0},
+            toolkit_dir=harbor_agent.REMOTE_TXBENCH_DIR,
+            enable_checklists=True,
+        )
+        self.assertTrue(enriched.startswith(PROMPT.rstrip()))
+        self.assertIn("total_files", enriched)
+        self.assertIn("Parsed <EVAL_ANSWER> fields", enriched)
+        self.assertIn("pharma_toolkit", enriched)
+        self.assertIn(harbor_agent.REMOTE_TXBENCH_DIR, enriched)
+        self.assertIn("Advisory checks", enriched)
+
+        self.assertEqual(
+            harbor_agent._parse_recon_stdout('noise\n{"total_files": 3, "files": []}\n'),
+            {"total_files": 3, "files": []},
+        )
+        self.assertIsNone(harbor_agent._parse_recon_stdout("not json"))
+        self.assertIsNone(harbor_agent._parse_recon_stdout('{"other": 1}'))
+
+        if not harbor_agent.HAS_HARBOR:
+            with self.assertRaises(ImportError):
+                harbor_agent.TxBenchClaudeAgent(logs_dir=Path("/tmp"))
+            with self.assertRaises(ImportError):
+                harbor_agent.TxBenchCodexAgent(logs_dir=Path("/tmp"))
+
+    @unittest.skipUnless(harbor_agent.HAS_HARBOR, "harbor not installed")
+    async def test_harbor_agents_configure_and_run_delegate_cleanly(self):
+        from types import SimpleNamespace
+        from harbor.agents.installed.claude_code import ClaudeCode
+        from harbor.agents.installed.codex import Codex
+
+        for cls, base_cls, expected_name in (
+            (harbor_agent.TxBenchClaudeAgent, ClaudeCode, "txbench-claude"),
+            (harbor_agent.TxBenchCodexAgent, Codex, "txbench-codex"),
+        ):
+            with self.subTest(agent=expected_name), tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(cls.name(), expected_name)
+                agent = cls(
+                    logs_dir=Path(tmp),
+                    model_name="anthropic/claude-sonnet-4-6" if base_cls is ClaudeCode else "openai/o3",
+                    enable_recon=True,
+                    enable_toolkit=True,
+                    enable_checklists=True,
+                    recon_dir="/app/data",
+                )
+                uploaded: list[tuple[str, str]] = []
+                commands: list[tuple[str, str]] = []
+
+                class FakeEnv:
+                    async def upload_file(self, src, dst):
+                        uploaded.append((Path(src).name, dst))
+
+                async def fake_exec_root(env, *, command, **kw):
+                    commands.append(("root", command))
+                    return SimpleNamespace(return_code=0, stdout="", stderr="")
+
+                async def fake_exec_agent(env, *, command, **kw):
+                    commands.append(("agent", command))
+                    return SimpleNamespace(
+                        return_code=0,
+                        stdout=json.dumps({"total_files": 1, "image_count": 0, "files": []}),
+                        stderr="",
+                    )
+
+                seen_instructions: list[str] = []
+
+                async def fake_base_run(self_agent, instruction, environment, context):
+                    seen_instructions.append(instruction)
+
+                env = FakeEnv()
+                with (
+                    patch.object(agent, "exec_as_root", fake_exec_root),
+                    patch.object(agent, "exec_as_agent", fake_exec_agent),
+                    patch.object(base_cls, "run", fake_base_run),
+                ):
+                    await agent.configure(env)
+                    self.assertEqual(
+                        uploaded,
+                        [
+                            ("recon.py", "/opt/txbench/recon.py"),
+                            ("toolkit.py", "/opt/txbench/pharma_toolkit.py"),
+                        ],
+                    )
+                    self.assertTrue(any("/opt/txbench" in cmd for who, cmd in commands if who == "root"))
+                    await agent.run(PROMPT, env, SimpleNamespace())
+                    self.assertEqual(len(seen_instructions), 1)
+                    self.assertTrue(seen_instructions[0].startswith(PROMPT.rstrip()))
+                    self.assertIn('"total_files": 1', seen_instructions[0])
+                    self.assertIn("pharma_toolkit", seen_instructions[0])
+                    self.assertIn("Advisory checks", seen_instructions[0])
 
 
 if __name__ == "__main__":

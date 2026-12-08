@@ -25,6 +25,7 @@
 | `txbench/mcp_server.py` | Zero-dependency read-only stdio MCP server (newline-delimited JSON-RPC 2.0) exposing five deterministic tools (`txbench_inspect_workspace`, `txbench_parse_contract`, `txbench_validate_answer`, `txbench_grade_answer`, `txbench_toolkit_info`) and read-only resources, with stdout isolated from tool output. |
 | `txbench/plugin.py` | On-demand plugin emitter (`install-plugin --target claude\|codex\|mcp-json`) resolving the active Python environment and repository `PYTHONPATH` without adding agent dot-directories to the repository. |
 | `txbench/tui.py` | Textual terminal workstation (`txbench-night` and `txbench-paper` themes) for inspecting datasets, contracts, and saved runs, and running or cancelling isolated CLI subprocesses (`SIGTERM`/`SIGINT` process-group cleanup). |
+| `txbench/harbor_agent.py` | Optional Harbor `BaseInstalledAgent` adapters (`TxBenchClaudeAgent`, `TxBenchCodexAgent`) staging read-only recon and `pharma_toolkit.py` in `/opt/txbench` so Harbor containers keep `/app` clean. |
 
 ## Python API
 

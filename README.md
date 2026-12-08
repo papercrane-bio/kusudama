@@ -126,6 +126,16 @@ txbench install-plugin --target codex --dry-run
 txbench install-plugin --target mcp-json --dry-run
 ```
 
+Run `txbench` inside Harbor benchmarks (`Terminal-Bench-Science`, `BiomniBench-DA`, or custom Harbor datasets) with the optional `.[harbor]` extra:
+
+```bash
+uv pip install -e ".[harbor]"
+harbor run -d terminal-bench-science/terminal-bench-science@v0.1 \
+  --agent-import-path txbench.harbor_agent:TxBenchClaudeAgent \
+  -m anthropic/claude-sonnet-4-6 \
+  --ak enable_toolkit=true --ak enable_checklists=true
+```
+
 ## Interfaces
 
 | Surface | Entry point | Scope |
@@ -135,6 +145,7 @@ txbench install-plugin --target mcp-json --dry-run
 | Read-only MCP server | `txbench mcp --allow-root <dir>` | Zero-dependency stdio JSON-RPC 2.0 server exposing five read-only inspection, contract, grading, and toolkit tools plus read-only resources. |
 | Plugin emitter | `txbench install-plugin --target <host>` | Emits portable MCP and skill manifests for Claude Code, Codex, or generic MCP JSON hosts. |
 | Terminal workstation | `txbench tui` | Textual interface in Paper and Night palettes for inspecting datasets, contracts, and saved runs and managing isolated CLI subprocesses. |
+| Harbor adapter | `txbench.harbor_agent:TxBenchClaudeAgent`, `TxBenchCodexAgent` | Optional Harbor `BaseInstalledAgent` wrappers staging recon and `pharma_toolkit.py` in `/opt/txbench` without touching `/app`. |
 
 ## Synthetic suites
 
@@ -161,7 +172,7 @@ tests/                      Offline unit and integration suite covering core mod
 assets/                     Dual-theme wordmarks, pipeline schematics, and Paper/Night workstation screenshots
 ```
 
-Run all 84 automated tests offline:
+Run the automated test suite offline:
 
 ```bash
 python -B -m unittest discover -s tests

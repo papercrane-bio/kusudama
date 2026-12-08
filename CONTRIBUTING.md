@@ -36,6 +36,6 @@ txbench --help
 
 ## Pull request checklist
 
-1. All 84 tests in `tests/` and `benchmarks/txbench_holdout/` pass cleanly.
+1. All tests in `tests/` and `benchmarks/txbench_holdout/` pass cleanly.
 2. Changes preserve workspace isolation (`txb_*` staging under `$TMPDIR`) and read-only MCP path validation.
 3. Documentation stays grounded in actual code and verified results, without secrets or machine-specific paths.
