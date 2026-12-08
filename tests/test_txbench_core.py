@@ -277,11 +277,33 @@ class Graders(unittest.TestCase):
         self.assertFalse(self.grade("interval_match", {"answer": 0.07}, interval="(0.07,0.08)", strict_open=True).passed)
         self.assertTrue(self.grade("interval_match", {"answer": "1.52"}, interval="[1.50, 1.54]", strict_open=True).passed)
         self.assertFalse(self.grade("interval_match", {"answer": 1.60}, interval="(1.50,1.54)").passed)
+        self.assertFalse(self.grade("interval_match", {"answer": -0.075}, interval="(-0.064,-0.084) ").passed)
+        self.assertTrue(self.grade("interval_match", {"answer": -0.075}, interval="(-0.064,-0.084) ", allow_reversed=True).passed)
+        self.assertTrue(self.grade("interval_match", {"answer": 1}, interval="[1,0)", strict_open=True, allow_reversed=True).passed)
+        self.assertFalse(self.grade("interval_match", {"answer": 0}, interval="[1,0)", strict_open=True, allow_reversed=True).passed)
+        self.assertTrue(self.grade("interval_match", {"answer": 0.5}, min=1, max=0, inclusive=False, allow_reversed=True).passed)
+        self.assertFalse(self.grade("interval_match", {"answer": 0}, min=1, max=0, inclusive=False, allow_reversed=True).passed)
+        self.assertFalse(self.grade("interval_match", {"answer": -0.075}, interval="(-0.064,-0.084)", allow_reversed="yes").passed)
         self.assertFalse(self.grade("interval_match", {"answer": "0.07"}, interval="(0.07,0.08)", inclusive="false").passed)
         self.assertFalse(self.grade("interval_match", {"answer": "0.07%%%"}, interval="(0.07,0.08)").passed)
         self.assertFalse(self.grade("interval_match", {"answer": "1_0"}, min=0, max=20).passed)
         self.assertTrue(self.grade("string_match", {"answer": "28%"}, expected="28").passed)
+        # strip_commas is opt-in, rejects leading-zero decimal commas and preserves exact large-integer tolerance.
+        self.assertFalse(self.grade("string_match", {"answer": 19159}, expected="19,159").passed)
+        self.assertTrue(self.grade("string_match", {"answer": 19159}, expected="19,159", strip_commas=True).passed)
+        self.assertTrue(self.grade("string_match", {"answer": "1,234%"}, expected="1234%", strip_percent=False, strip_commas=True).passed)
+        self.assertFalse(self.grade("string_match", {"answer": "0,123"}, expected="123", strip_commas=True, relative_tolerance=0.01).passed)
+        self.assertFalse(self.grade("string_match", {"answer": "12,34"}, expected="1234", strip_commas=True).passed)
+        self.assertFalse(self.grade("string_match", {"answer": "9,007,199,254,740,993"}, expected="9007199254740992", strip_commas=True, relative_tolerance=0).passed)
+        self.assertFalse(self.grade("string_match", {"answer": "1e9999999"}, expected="5", relative_tolerance=0.1).passed)
+        self.assertFalse(self.grade("string_match", {"answer": "ab"}, expected="a,b", strip_commas=True).passed)
+        self.assertFalse(self.grade("string_match", {"answer": "1"}, expected="1", strip_commas="yes").passed)
         self.assertTrue(self.grade("string_match", {"answer": 337}, expected="337").passed)
+        with self.assertRaises(ValueError):
+            graders.validate_eval_spec({"grader": {"type": "interval_match", "config": {"interval": "[1,0)"}}})
+        graders.validate_eval_spec({"grader": {"type": "interval_match", "config": {"interval": "[1,0)", "allow_reversed": True}}})
+        with self.assertRaises(ValueError):
+            graders.validate_eval_spec({"grader": {"type": "string_match", "config": {"expected": "1", "strip_commas": "yes"}}})
         self.assertTrue(self.grade("string_match", {"answer": "4.82"}, expected="4.8", relative_tolerance=0.01).passed)
         self.assertFalse(self.grade("string_match", {"answer": "5.5"}, expected="4.8", relative_tolerance=0.01).passed)
         for bad_sm in [
@@ -478,6 +500,10 @@ class Recon(TempCase):
         with gzip.open(self.root / "reads.fastq.gz", "wt", encoding="utf-8") as gz:
             gz.write("@r1\nACGTAC\n+\nIIIIII\n@r2\nTGCA\n+\nIIII\n")
         (self.root / "regions.bed").write_text("track name=t\nchr1\t10\t20\tp1\n", encoding="utf-8")
+        (self.root / "peaks.narrowPeak").write_text("chr1\t100\t200\tpk1\t50\t.\t2.1\t4.0\t3.2\t50\n", encoding="utf-8")
+        (self.root / "hallmark.gmt").write_text("HALLMARK_G2M\turl\tCDK1\tCCNB1\tPLK1\nHALLMARK_MYC\turl\tMYC\n", encoding="utf-8")
+        with gzip.open(self.root / "geo.soft.gz", "wt", encoding="utf-8") as gz:
+            gz.write("^SERIES = GSE00001\n!Series_title = Demo\n")
         (self.root / "genome.fai").write_text("chr1\t248956422\t52\t60\t61\n", encoding="utf-8")
         wb = openpyxl.Workbook()
         ws = wb.active
@@ -506,7 +532,40 @@ class Recon(TempCase):
         self.assertEqual((by_path["ortholog.faa"]["headers_in_head"], by_path["ortholog.faa"]["first_seq_length"]), (2, 8))
         self.assertEqual((by_path["reads.fastq.gz"]["records_in_head"], by_path["reads.fastq.gz"]["first_read_length"]), (2, 6))
         self.assertEqual(by_path["regions.bed"]["column_count"], 4)
+        self.assertEqual(by_path["peaks.narrowPeak"]["column_count"], 10)
+        self.assertEqual(by_path["hallmark.gmt"]["set_count_in_head"], 2)
+        self.assertEqual(by_path["hallmark.gmt"]["sample_sets"][0], {"name": "HALLMARK_G2M", "gene_count": 3})
+        self.assertIn("GSE00001", by_path["geo.soft.gz"]["head"])
         self.assertEqual(by_path["genome.fai"]["column_count"], 5)
+        # GMT respects max_sample_rows=0, clips >80 char names with truncated=True, and handles gzip + unicode separators.
+        gmt_dir = self.root / "gmt_edge"
+        gmt_dir.mkdir()
+        long_name = "S_" + ("X" * 90)
+        with gzip.open(gmt_dir / "sets.gmt.gz", "wt", encoding="utf-8") as gz:
+            gz.write(f"{long_name}\turl\tG1\u2028G2\tG3\nSET2\turl\tG4\n")
+        with gzip.open(gmt_dir / "peaks.narrowPeak.gz", "wt", encoding="utf-8") as gz:
+            gz.write("chr1\t1\t50\tp1\t10\t.\t1\t2\t3\t25\n")
+        (gmt_dir / "cut.soft").write_text("^SERIES = GSE99999\n" + ("!meta\n" * 40), encoding="utf-8")
+        g_rep = recon.inspect_workspace(gmt_dir, max_sample_rows=0, max_text_bytes=120)
+        g_by = {f["path"]: f for f in g_rep["files"]}
+        self.assertTrue(g_rep["truncated"])
+        self.assertEqual(g_by["sets.gmt.gz"]["sample_sets"], [])
+        self.assertEqual(g_by["peaks.narrowPeak.gz"]["column_count"], 10)
+        g_rep2 = recon.inspect_workspace(gmt_dir, max_sample_rows=5, max_text_bytes=4096)
+        g_by2 = {f["path"]: f for f in g_rep2["files"]}
+        self.assertTrue(g_rep2["truncated"])
+        self.assertEqual(g_by2["sets.gmt.gz"]["set_count_in_head"], 2)
+        self.assertEqual(len(g_by2["sets.gmt.gz"]["sample_sets"][0]["name"]), 80)
+        g_rep_chars = recon.inspect_workspace(gmt_dir, max_sample_rows=5, max_row_chars=4, max_text_bytes=4096)
+        self.assertTrue(g_rep_chars["truncated"])
+        self.assertEqual(len({f["path"]: f for f in g_rep_chars["files"]}["sets.gmt.gz"]["sample_sets"][0]["name"]), 4)
+        g_rep_zero = recon.inspect_workspace(gmt_dir, max_sample_rows=5, max_row_chars=0, max_text_bytes=4096)
+        self.assertTrue(g_rep_zero["truncated"])
+        self.assertEqual({f["path"]: f for f in g_rep_zero["files"]}["sets.gmt.gz"]["sample_sets"], [])
+        soft_only = self.root / "soft_only"
+        soft_only.mkdir()
+        (soft_only / "cut.soft").write_text("^SERIES = GSE99999\n" + ("!meta\n" * 40), encoding="utf-8")
+        self.assertTrue(recon.inspect_workspace(soft_only, max_text_bytes=64)["truncated"])
         self.assertEqual(by_path["table.xlsx"]["sheets"], ["Results"])
         self.assertEqual(by_path["table.xlsx"]["columns"], ["gene", "log2fc"])
 

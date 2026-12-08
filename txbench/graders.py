@@ -6,10 +6,12 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal, DecimalException
 from typing import Any
 
 _INTERVAL_RE = re.compile(r"^\s*([\[(])\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*,\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*([\])])\s*$")
 _STRICT_NUMBER_RE = re.compile(r"^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?%?\s*$")
+_COMMA_NUMBER_RE = re.compile(r"^[+-]?[1-9][0-9]{0,2}(?:,[0-9]{3})+(?:\.[0-9]+)?%?$")
 _MAX_LCS_WORK = 1_000_000
 _KNOWN_GRADERS = frozenset(
     {
@@ -285,6 +287,9 @@ def _interval_match(answer: dict, cfg: dict) -> tuple[bool, dict]:
         _require(type(cfg["inclusive"]) is bool, "inclusive must be a boolean")
     if "strict_open" in cfg:
         _require(type(cfg["strict_open"]) is bool, "strict_open must be a boolean")
+    if "allow_reversed" in cfg:
+        _require(type(cfg["allow_reversed"]) is bool, "allow_reversed must be a boolean")
+    allow_reversed = cfg.get("allow_reversed", False)
     raw_actual = answer[field]
     if isinstance(raw_actual, str):
         _require(bool(_STRICT_NUMBER_RE.fullmatch(raw_actual)), "expected a finite numeric string")
@@ -304,20 +309,25 @@ def _interval_match(answer: dict, cfg: dict) -> tuple[bool, dict]:
     else:
         lo, hi = _number(cfg["min"]), _number(cfg["max"])
         left_inc = right_inc = cfg.get("inclusive", True)
-    _require(lo <= hi, "interval min must be <= max")
+    if lo > hi:
+        _require(allow_reversed, "interval min must be <= max")
+        lo, hi = hi, lo
+        left_inc, right_inc = right_inc, left_inc
     ok_lo = actual >= lo if left_inc else actual > lo
     ok_hi = actual <= hi if right_inc else actual < hi
     passed = ok_lo and ok_hi
     return passed, {"actual": actual, "min": lo, "max": hi, "passed": passed}
 
 
-def _clean_scalar_str(v: Any, *, case_sensitive: bool, strip_pct: bool) -> str:
+def _clean_scalar_str(v: Any, *, case_sensitive: bool, strip_pct: bool, strip_commas: bool = False) -> str:
     _require(type(v) in (str, int, float, bool), "expected a finite scalar value")
     if type(v) is float:
         _number(v)
     s = str(v).strip()
     if strip_pct and s.endswith("%"):
         s = s[:-1].strip()
+    if strip_commas and _COMMA_NUMBER_RE.fullmatch(s):
+        s = s.replace(",", "")
     _require(bool(s), "empty scalar value")
     return s if case_sensitive else s.lower()
 
@@ -328,8 +338,11 @@ def _string_match(answer: dict, cfg: dict) -> tuple[bool, dict]:
         _require(type(cfg["case_sensitive"]) is bool, "case_sensitive must be a boolean")
     if "strip_percent" in cfg:
         _require(type(cfg["strip_percent"]) is bool, "strip_percent must be a boolean")
+    if "strip_commas" in cfg:
+        _require(type(cfg["strip_commas"]) is bool, "strip_commas must be a boolean")
     case_sensitive = cfg.get("case_sensitive", False)
     strip_pct = cfg.get("strip_percent", True)
+    strip_commas = cfg.get("strip_commas", False)
     rel_tol = cfg.get("relative_tolerance")
     if rel_tol is not None:
         _require(_number(rel_tol) >= 0, "relative_tolerance must be non-negative")
@@ -341,8 +354,13 @@ def _string_match(answer: dict, cfg: dict) -> tuple[bool, dict]:
     if "expected" in cfg:
         targets_raw.append(cfg["expected"])
     _require(bool(targets_raw), "expected or expected_values must be non-empty")
-    targets = [_clean_scalar_str(t, case_sensitive=case_sensitive, strip_pct=strip_pct) for t in targets_raw]
-    actual_norm = _clean_scalar_str(answer[field], case_sensitive=case_sensitive, strip_pct=strip_pct)
+    targets = [
+        _clean_scalar_str(t, case_sensitive=case_sensitive, strip_pct=strip_pct, strip_commas=strip_commas)
+        for t in targets_raw
+    ]
+    actual_norm = _clean_scalar_str(
+        answer[field], case_sensitive=case_sensitive, strip_pct=strip_pct, strip_commas=strip_commas
+    )
 
     passed = False
     for target_norm in targets:
@@ -351,12 +369,13 @@ def _string_match(answer: dict, cfg: dict) -> tuple[bool, dict]:
             break
         if rel_tol is not None:
             try:
-                av, tv = float(actual_norm), float(target_norm)
-                if math.isfinite(av) and math.isfinite(tv):
-                    passed = (av == 0) if tv == 0 else (abs(av - tv) / abs(tv) <= rel_tol)
+                av, tv = Decimal(actual_norm), Decimal(target_norm)
+                if av.is_finite() and tv.is_finite():
+                    tol_d = Decimal(str(rel_tol))
+                    passed = (av == 0) if tv == 0 else (abs(av - tv) <= tol_d * abs(tv))
                     if passed:
                         break
-            except ValueError:
+            except DecimalException:
                 pass
     return passed, {"actual": actual_norm, "passed": passed}
 
@@ -463,20 +482,25 @@ def _validate_grader_spec(spec: Any) -> None:
             _require(type(cfg["inclusive"]) is bool, "inclusive must be a boolean")
         if "strict_open" in cfg:
             _require(type(cfg["strict_open"]) is bool, "strict_open must be a boolean")
+        if "allow_reversed" in cfg:
+            _require(type(cfg["allow_reversed"]) is bool, "allow_reversed must be a boolean")
+        allow_reversed = cfg.get("allow_reversed", False)
         if "interval" in cfg:
             _require(isinstance(cfg["interval"], str), "interval must be a string")
             m = _INTERVAL_RE.fullmatch(cfg["interval"])
             _require(m is not None, "invalid interval syntax")
             lo, hi = _number(float(m[2])), _number(float(m[3]))
-            _require(lo <= hi, "interval min must be <= max")
+            _require(allow_reversed or lo <= hi, "interval min must be <= max")
         else:
             lo, hi = _number(cfg["min"]), _number(cfg["max"])
-            _require(lo <= hi, "interval min must be <= max")
+            _require(allow_reversed or lo <= hi, "interval min must be <= max")
     elif kind == "string_match":
         if "case_sensitive" in cfg:
             _require(type(cfg["case_sensitive"]) is bool, "case_sensitive must be a boolean")
         if "strip_percent" in cfg:
             _require(type(cfg["strip_percent"]) is bool, "strip_percent must be a boolean")
+        if "strip_commas" in cfg:
+            _require(type(cfg["strip_commas"]) is bool, "strip_commas must be a boolean")
         if "relative_tolerance" in cfg and cfg["relative_tolerance"] is not None:
             _require(_number(cfg["relative_tolerance"]) >= 0, "relative_tolerance must be non-negative")
         raw_vals: list[Any] = []
@@ -488,7 +512,10 @@ def _validate_grader_spec(spec: Any) -> None:
         _require(bool(raw_vals), "expected or expected_values must be non-empty")
         for v in raw_vals:
             _clean_scalar_str(
-                v, case_sensitive=cfg.get("case_sensitive", False), strip_pct=cfg.get("strip_percent", True)
+                v,
+                case_sensitive=cfg.get("case_sensitive", False),
+                strip_pct=cfg.get("strip_percent", True),
+                strip_commas=cfg.get("strip_commas", False),
             )
     elif kind in ("all_of", "composite"):
         children = cfg.get("children")

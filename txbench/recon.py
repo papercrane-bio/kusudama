@@ -13,13 +13,17 @@ from pathlib import Path
 
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"})
 _TABLE = {".csv", ".tsv", ".csv.gz", ".tsv.gz", ".parquet", ".xlsx"}
-_TEXT = {".json", ".txt", ".txt.gz", ".md", ".smi", ".smarts"}
-_OMICS = {".h5ad", ".h5", ".mtx", ".mtx.gz"}
+_TEXT = {".json", ".txt", ".txt.gz", ".md", ".smi", ".smarts", ".soft", ".soft.gz"}
+_OMICS = {".h5ad", ".h5", ".mtx", ".mtx.gz", ".gmt", ".gmt.gz"}
 _GENOMICS = {
     ".vcf",
     ".vcf.gz",
     ".bed",
     ".bed.gz",
+    ".narrowpeak",
+    ".narrowpeak.gz",
+    ".broadpeak",
+    ".broadpeak.gz",
     ".gtf",
     ".gtf.gz",
     ".gff",
@@ -45,6 +49,10 @@ _FASTQ = {".fq", ".fq.gz", ".fastq", ".fastq.gz"}
 _TAB_GENOMICS = {
     ".bed",
     ".bed.gz",
+    ".narrowpeak",
+    ".narrowpeak.gz",
+    ".broadpeak",
+    ".broadpeak.gz",
     ".gtf",
     ".gtf.gz",
     ".gff",
@@ -419,7 +427,32 @@ def _inspect(p: Path, ext: str, size: int, rows: int, limit: int, chars: int) ->
     raw, text = _read_bounded_text(p, compressed, limit)
     is_cut = len(raw) == limit and (compressed or size > limit)
     if ext in _TEXT:
-        return {"head": text}
+        return {"head": text, "_truncated": is_cut}
+    if ext in (".gmt", ".gmt.gz"):
+        sets: list[dict] = []
+        set_count = 0
+        sample_cap = min(rows, 10)
+        name_cap = min(chars, 80)
+        name_clipped = False
+        for line in io.StringIO(text, newline=""):
+            ended = line.endswith(("\n", "\r")) or not is_cut
+            clean = line.rstrip("\r\n")
+            if not clean.strip() or not ended:
+                continue
+            parts = clean.split("\t")
+            if len(parts) >= 2:
+                set_count += 1
+                if len(sets) < sample_cap and name_cap > 0:
+                    raw_name = parts[0]
+                    if len(raw_name) > name_cap:
+                        name_clipped = True
+                    genes = [g for g in parts[2:] if g.strip()]
+                    sets.append({"name": raw_name[:name_cap], "gene_count": len(genes)})
+        return {
+            "set_count_in_head": set_count,
+            "sample_sets": sets,
+            "_truncated": is_cut or set_count > sample_cap or name_clipped or (set_count > 0 and name_cap == 0),
+        }
     if ext == ".bed" and raw.startswith(b"\x6c\x1b\x01"):
         return {"binary_format": "plink_bed"}
     if ext in (".vcf", ".vcf.gz"):
@@ -588,6 +621,7 @@ def inspect_workspace(
             "columns",
             "hdf5_summary",
             "sample_headers",
+            "sample_sets",
             "obs_columns",
             "var_columns",
             "info_fields",

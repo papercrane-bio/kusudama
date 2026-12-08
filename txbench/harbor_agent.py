@@ -148,7 +148,7 @@ if HAS_HARBOR:
         )
         enable_checklists: bool = Field(
             default=False,
-            description="Append the preclinical pharmacology advisory checklist to the instruction.",
+            description="Append the advisory analysis checklist to the instruction.",
         )
         recon_dir: str = Field(
             default="auto",
@@ -166,7 +166,7 @@ if HAS_HARBOR:
         )
         enable_checklists: bool = Field(
             default=False,
-            description="Append the preclinical pharmacology advisory checklist to the instruction.",
+            description="Append the advisory analysis checklist to the instruction.",
         )
         recon_dir: str = Field(
             default="auto",
