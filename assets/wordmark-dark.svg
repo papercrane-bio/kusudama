@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 86" width="340" height="86" role="img" aria-label="txbench">
+  <style>
+    .wordmark {
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif;
+      font-size: 68px;
+      font-weight: 400;
+      letter-spacing: -1.5px;
+      fill: #e7efe6;
+    }
+  </style>
+  <text x="170" y="64" text-anchor="middle" class="wordmark">txbench</text>
+</svg>

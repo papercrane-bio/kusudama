@@ -1,0 +1,703 @@
+"""Tests for txbench MCP server, cross-agent plugin emitter, CLI extensions, and TUI."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import os
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from txbench import backends, cli, harness, mcp_server, plugin
+
+try:
+    from txbench import tui
+
+    HAS_TEXTUAL = True
+except ModuleNotFoundError:
+    HAS_TEXTUAL = False
+
+
+PROMPT = (
+    "Analyze assay.csv and return your answer inside:\n"
+    '<EVAL_ANSWER>\n{"hit": "<string>", "count": <int>}\n</EVAL_ANSWER>\n'
+)
+
+
+def _make_sample_workspace(root: Path) -> tuple[Path, Path, Path]:
+    data_dir = root / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "assay.csv").write_text("compound,ic50_nm\nCMP_A,12.5\nCMP_B,840.0\n", encoding="utf-8")
+    eval_file = root / "eval.json"
+    eval_file.write_text(
+        json.dumps(
+            {
+                "id": "demo_assay_01",
+                "task": PROMPT,
+                "data_dir": "data",
+                "grader": {
+                    "type": "all_of",
+                    "config": {
+                        "children": [
+                            {"type": "multiple_choice", "config": {"answer_field": "hit", "correct_answer": "CMP_A"}},
+                            {
+                                "type": "numeric_tolerance",
+                                "config": {"ground_truth": {"count": 1}, "tolerances": {"count": {"type": "absolute", "value": 0}}},
+                            },
+                        ]
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest = root / "manifest.json"
+    manifest.write_text(json.dumps({"tasks": [{"eval_path": "eval.json"}]}), encoding="utf-8")
+    return data_dir, eval_file, manifest
+
+
+class McpServerTests(unittest.TestCase):
+    def test_protocol_handshake_and_edge_cases(self):
+        init = mcp_server.handle_message(
+            {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+        )
+        self.assertEqual(init["id"], 0)
+        self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
+        self.assertEqual(init["result"]["serverInfo"]["name"], mcp_server.SERVER_NAME)
+
+        # Unhashable protocolVersion must not raise TypeError.
+        init_bad_ver = mcp_server.handle_message(
+            {"jsonrpc": "2.0", "id": "req-1", "method": "initialize", "params": {"protocolVersion": []}}
+        )
+        self.assertEqual(init_bad_ver["result"]["protocolVersion"], mcp_server.DEFAULT_PROTOCOL_VERSION)
+
+        self.assertIsNone(mcp_server.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        self.assertEqual(mcp_server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "ping"})["result"], {})
+
+        # Non-dict params and invalid id types return standard JSON-RPC errors.
+        bad_params = mcp_server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": []})
+        self.assertEqual(bad_params["error"]["code"], -32602)
+        bad_id = mcp_server.handle_message({"jsonrpc": "2.0", "id": True, "method": "ping"})
+        self.assertEqual(bad_id["error"]["code"], -32600)
+        self.assertIsNone(bad_id["id"])
+        unknown_method = mcp_server.handle_message({"jsonrpc": "2.0", "id": 4, "method": "nope"})
+        self.assertEqual(unknown_method["error"]["code"], -32601)
+        unknown_tool = mcp_server.handle_message(
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "no_such_tool"}}
+        )
+        self.assertEqual(unknown_tool["error"]["code"], -32602)
+        self.assertEqual(unknown_tool["error"]["message"], "unknown tool: no_such_tool")
+        missing_res = mcp_server.handle_message(
+            {"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": "txbench://missing"}}
+        )
+        self.assertEqual(missing_res["error"]["code"], -32002)
+        bad_res = mcp_server.handle_message({"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {}})
+        self.assertEqual(bad_res["error"]["code"], -32602)
+
+        listed = mcp_server.handle_message({"jsonrpc": "2.0", "id": 8, "method": "tools/list"})
+        tools = listed["result"]["tools"]
+        self.assertEqual(
+            [t["name"] for t in tools],
+            [
+                "txbench_inspect_workspace",
+                "txbench_parse_contract",
+                "txbench_validate_answer",
+                "txbench_grade_answer",
+                "txbench_toolkit_info",
+            ],
+        )
+        for tool in tools:
+            self.assertTrue(tool["annotations"]["readOnlyHint"])
+            self.assertFalse(tool["annotations"]["destructiveHint"])
+
+    def test_all_five_tools_and_resources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir, _, _ = _make_sample_workspace(Path(tmp))
+            inspect = mcp_server.call_tool(
+                "txbench_inspect_workspace",
+                {"data_dir": str(data_dir), "include_hashes": True},
+            )
+            self.assertEqual(inspect["total_files"], 1)
+            self.assertIn("assay.csv", inspect["hashes"])
+            self.assertFalse(inspect["hashes_truncated"])
+
+            capped = mcp_server.call_tool(
+                "txbench_inspect_workspace",
+                {"data_dir": str(data_dir), "include_hashes": True, "max_hash_bytes": 5},
+            )
+            self.assertTrue(capped["hashes_truncated"])
+            self.assertEqual(capped["hashes"], {})
+
+            # Strict argument type checks reject bool ints, string bools, and falsy non-dicts.
+            for bad_args in (
+                [],
+                "",
+                {"data_dir": str(data_dir), "max_files": True},
+                {"data_dir": str(data_dir), "max_hash_bytes": True},
+                {"data_dir": str(data_dir), "include_hashes": "false"},
+            ):
+                with self.assertRaises(ValueError):
+                    mcp_server.call_tool("txbench_inspect_workspace", bad_args)
+
+            parsed = mcp_server.call_tool("txbench_parse_contract", {"task_prompt": PROMPT})
+            self.assertEqual(parsed["format_kind"], "json_object")
+            self.assertFalse(parsed["is_ambiguous"])
+            self.assertEqual(sorted(parsed["required_keys"]), ["count", "hit"])
+
+            good = mcp_server.call_tool(
+                "txbench_validate_answer",
+                {"task_prompt": PROMPT, "answer": {"hit": "CMP_A", "count": 1}},
+            )
+            self.assertTrue(good["valid"])
+            self.assertEqual(good["errors"], [])
+
+            ambiguous = mcp_server.call_tool(
+                "txbench_validate_answer",
+                {"task_prompt": "Summarize the experiment in plain prose.", "answer": {"note": "ok"}},
+            )
+            self.assertTrue(ambiguous["contract"]["is_ambiguous"])
+            self.assertEqual(ambiguous["contract"]["format_kind"], "unknown")
+
+            graded = mcp_server.call_tool(
+                "txbench_grade_answer",
+                {
+                    "answer": {"hit": "CMP_A", "count": 1},
+                    "grader_spec": {
+                        "type": "all_of",
+                        "config": {
+                            "children": [
+                                {"type": "multiple_choice", "config": {"answer_field": "hit", "correct_answer": "CMP_A"}},
+                                {
+                                    "type": "numeric_tolerance",
+                                    "config": {"ground_truth": {"count": 1}, "tolerances": {"count": {"type": "absolute", "value": 0}}},
+                                },
+                            ]
+                        },
+                    },
+                },
+            )
+            self.assertTrue(graded["passed"])
+            self.assertEqual(graded["score"], 1.0)
+
+            tk_list = mcp_server.call_tool("txbench_toolkit_info", {})
+            self.assertEqual(tk_list["count"], 9)
+            for fn in tk_list["functions"]:
+                self.assertIn(")", fn["signature"])
+                self.assertFalse(fn["signature"].endswith("("))
+            tk_one = mcp_server.call_tool("txbench_toolkit_info", {"function_name": "unbound_exposure"})
+            self.assertIn("def unbound_exposure", tk_one["source"])
+
+            res_list = mcp_server.handle_message({"jsonrpc": "2.0", "id": 4, "method": "resources/list"})
+            uris = [r["uri"] for r in res_list["result"]["resources"]]
+            self.assertIn("txbench://toolkit.py", uris)
+            self.assertIn("txbench://docs/architecture", uris)
+            res_read = mcp_server.handle_message(
+                {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": "txbench://toolkit.py"}}
+            )
+            self.assertIn("def unbound_exposure", res_read["result"]["contents"][0]["text"])
+
+    def test_security_guards_and_stdio_robustness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            link = root / "link"
+            link.symlink_to(real_dir)
+            fake_home = root / "home"
+            hidden_dir = fake_home / ".secret"
+            hidden_dir.mkdir(parents=True)
+            allowed_root = root / "allowed"
+            allowed_root.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+
+            with patch.object(Path, "home", return_value=fake_home):
+                for bad in (str(link), "/", str(fake_home), str(fake_home.parent), str(hidden_dir), str(root / "missing")):
+                    with self.assertRaises(ValueError):
+                        mcp_server.call_tool("txbench_inspect_workspace", {"data_dir": bad})
+                with self.assertRaises(ValueError):
+                    mcp_server.call_tool(
+                        "txbench_inspect_workspace", {"data_dir": str(outside)}, allowed_roots=(allowed_root,)
+                    )
+
+        # Hidden descendants are skipped before max_files and image_count caps.
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir, _, _ = _make_sample_workspace(Path(tmp))
+            secret_dir = data_dir / ".git"
+            secret_dir.mkdir()
+            for i in range(105):
+                (secret_dir / f"obj_{i:03d}.txt").write_text("hidden", encoding="utf-8")
+            for i in range(60):
+                (data_dir / f"img_{i:02d}.png").write_bytes(b"not-a-real-png")
+            rep = mcp_server.call_tool(
+                "txbench_inspect_workspace",
+                {"data_dir": str(data_dir), "max_files": 10, "include_hashes": True},
+            )
+            paths_seen = [f["path"] for f in rep["files"]]
+            self.assertIn("assay.csv", paths_seen)
+            self.assertFalse(any(p.startswith(".git") for p in paths_seen))
+            self.assertEqual(rep["image_count"], 60)
+            self.assertEqual(len(rep["image_files"]), 50)
+            self.assertFalse(any(k.startswith(".git") for k in rep["hashes"]))
+
+        # Reject invalid UTF-8, NaN id, 1e999, deep nesting, huge ints, and isolate stray stdout prints.
+        deep = b'{"jsonrpc":"2.0","id":4,"method":"ping","params":' + (b"[" * 1200) + (b"]" * 1200) + b"}\n"
+        huge_int = b'{"jsonrpc":"2.0","id":5,"method":"ping","params":{"n":' + (b"9" * 5000) + b"}}\n"
+        raw_in = io.BytesIO(
+            b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
+            b"\xff\xfe\n"
+            b'{"jsonrpc":"2.0","id":NaN,"method":"ping"}\n'
+            b'{"jsonrpc":"2.0","id":2,"method":"ping","params":{"x":1e999}}\n'
+            + deep
+            + huge_int
+            + b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"txbench_toolkit_info","arguments":{}}}\n'
+        )
+        out_buf = io.StringIO()
+        real_call = mcp_server.call_tool
+
+        def noisy_call(name, arguments, **kw):
+            print("NOISY STDOUT LEAK")
+            return real_call(name, arguments, **kw)
+
+        with patch.object(mcp_server, "call_tool", noisy_call):
+            rc = mcp_server.serve_stdio(stdin=raw_in, stdout=out_buf)
+        self.assertEqual(rc, 0)
+        lines = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 7)
+        self.assertEqual(lines[0]["id"], 1)
+        for err_idx in (1, 2, 3, 5):
+            self.assertEqual(lines[err_idx]["error"]["code"], -32700)
+        self.assertIn(lines[4]["error"]["code"], (-32700, -32602))
+        self.assertEqual(lines[6]["id"], 3)
+        self.assertFalse(lines[6]["result"]["isError"])
+
+    def test_live_stdio_subprocess_mcp_and_audit_taint(self):
+        repo_root = str(Path(__file__).resolve().parents[1])
+        env = {**os.environ, "PYTHONPATH": repo_root}
+        payload = (
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n"
+            + json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "txbench", "mcp"],
+            input=payload,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=True,
+        )
+        replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual([r["id"] for r in replies], [1, 2])
+        self.assertEqual(len(replies[1]["result"]["tools"]), 5)
+
+        # Solver invoking txbench_* MCP tools (directly or via server arg) is tainted; venv path is not.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            log1 = json.dumps({"type": "tool_use", "name": "mcp__txbench__txbench_toolkit_info", "input": {}})
+            log2 = json.dumps({"type": "mcp_tool_call", "name": "call_mcp_tool", "arguments": {"ServerName": "txbench", "ToolName": "inspect"}})
+            log_ok = json.dumps({"type": "tool_use", "name": "bash", "input": {"command": "/Users/x/.local/share/txbench-venv/bin/python -c 1"}})
+            self.assertTrue(backends.audit_event_log(log1, staged_ws=ws)["tainted"])
+            self.assertTrue(backends.audit_event_log(log2, staged_ws=ws)["tainted"])
+            self.assertFalse(backends.audit_event_log(log_ok, staged_ws=ws)["tainted"])
+
+
+class PluginAndCliTests(unittest.TestCase):
+    def test_all_targets_preserve_venv_symlinks_and_refuse_bad_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_py = root / "base_python"
+            base_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            base_py.chmod(base_py.stat().st_mode | stat.S_IXUSR)
+            venv_py = root / "myvenv" / "bin" / "python"
+            venv_py.parent.mkdir(parents=True)
+            venv_py.symlink_to(base_py)
+            self.assertEqual(plugin.resolve_python_bin(str(venv_py)), os.path.abspath(str(venv_py)))
+
+            notes = root / "notes.txt"
+            notes.write_text("not executable", encoding="utf-8")
+            for bad_py in ("", "   ", str(notes), str(root / "missing")):
+                with self.assertRaises(ValueError):
+                    plugin.resolve_python_bin(bad_py)
+
+            for target in plugin.TARGETS:
+                dest = root / target
+                res = plugin.install_plugin(target, dest_dir=dest, python_bin=str(venv_py))
+                self.assertEqual(res["target"], target)
+                self.assertTrue(res["files"])
+                for written in res["files"]:
+                    self.assertTrue(Path(written).is_file())
+
+            mcp_cfg = json.loads((root / "mcp-json/mcp_config.json").read_text(encoding="utf-8"))
+            entry = mcp_cfg["mcpServers"][mcp_server.SERVER_NAME]
+            self.assertEqual(entry["command"], os.path.abspath(str(venv_py)))
+            self.assertEqual(entry["args"], ["-B", "-m", "txbench", "mcp"])
+            self.assertTrue(Path(entry["env"]["PYTHONPATH"]).is_dir())
+
+            # Space-bearing paths are shell-quoted in SKILL.md.
+            spaced = root / "my repo"
+            spaced.mkdir()
+            skill_text = plugin.render_skill_md(python_bin=str(venv_py), repo_root=spaced)
+            self.assertIn(f"PYTHONPATH='{spaced}'", skill_text)
+
+            claude_manifest = json.loads((root / "claude/.claude-plugin/plugin.json").read_text(encoding="utf-8"))
+            self.assertEqual(claude_manifest["skills"], ["./skills/"])
+            self.assertIn(mcp_server.SERVER_NAME, claude_manifest["mcpServers"])
+
+            preview = plugin.install_plugin("codex", dest_dir=root / "dry", python_bin=str(venv_py), dry_run=True)
+            self.assertFalse((root / "dry").exists())
+            self.assertIn("SKILL.md", preview["files"])
+            self.assertIn("codex-mcp-snippet.toml", preview["files"])
+
+            sym = root / "sym"
+            sym.symlink_to(root / "claude")
+            with self.assertRaises(ValueError):
+                plugin.install_plugin("claude", dest_dir=sym, python_bin=str(venv_py))
+
+    def test_cli_prompt_file_validation_and_install_plugin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir, _, _ = _make_sample_workspace(root)
+            pf = root / "prompt.txt"
+            pf.write_text(PROMPT, encoding="utf-8")
+            out_file = root / "run.json"
+            fake_backend = backends.CallableBackend(lambda *_: {"hit": "CMP_A", "count": 1}, name="fake")
+            with patch.object(harness, "make_backend", return_value=fake_backend):
+                rc = cli.main(
+                    [
+                        "run",
+                        "--prompt-file",
+                        str(pf),
+                        "--data-dir",
+                        str(data_dir),
+                        "--eval-id",
+                        "demo_assay_01",
+                        "--backend",
+                        "fake",
+                        "--no-strict-vision-gate",
+                        "--timeout",
+                        "60",
+                        "--out",
+                        str(out_file),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out_file.read_text(encoding="utf-8"))["answer"], {"hit": "CMP_A", "count": 1})
+
+            for bad_argv in (
+                ["run", "--prompt", "   ", "--data-dir", str(data_dir), "--timeout", "60"],
+                ["run", "--prompt-file", str(root / "missing.txt"), "--data-dir", str(data_dir), "--timeout", "60"],
+                ["run", "--prompt", PROMPT, "--data-dir", str(data_dir), "--timeout", "0"],
+            ):
+                with self.assertRaises(ValueError):
+                    cli.main(bad_argv)
+
+            buf = io.StringIO()
+            with patch.object(sys, "stdout", buf):
+                rc2 = cli.main(["install-plugin", "--target", "mcp-json", "--dry-run", "--python", sys.executable])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(json.loads(buf.getvalue())["dry_run"])
+
+
+@unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
+class TuiClickThroughTests(unittest.IsolatedAsyncioTestCase):
+    async def test_css_selectors_and_results_strict_verdicts(self):
+        self.assertIn("ListItem.-highlight", tui.TxBenchApp.CSS)
+        self.assertNotIn("ListItem.--highlight", tui.TxBenchApp.CSS)
+        self.assertIn("Tabs:focus Tab.-active", tui.TxBenchApp.CSS)
+        self.assertIn("Input > .input--placeholder", tui.TxBenchApp.CSS)
+
+        # Saved ablation record with score=0.0 and grade.passed=True must load as fail; summary files skipped.
+        with tempfile.TemporaryDirectory() as tmp:
+            rdir = Path(tmp)
+            (rdir / "ablation_report.json").write_text(json.dumps({"baseline": "b", "arms": {}}), encoding="utf-8")
+            (rdir / "run_tainted.json").write_text(
+                json.dumps(
+                    {
+                        "arm": "full",
+                        "task_id": "t1",
+                        "score": 0.0,
+                        "tainted": True,
+                        "grade": {"passed": True, "reasoning": "raw pass"},
+                        "answer": {"hit": "CMP_A"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            entries, _ = tui.load_source(results_dir=rdir)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0].status, "fail")
+            self.assertIn("verdict: fail", tui.format_result_summary(entries[0].result))
+
+    async def test_empty_state_modal_theme_responsive_inspection_and_data_dir_prefill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir, _, manifest = _make_sample_workspace(root)
+
+            # Passing --data-dir alone pre-fills the input without throwing.
+            prefill_app = tui.TxBenchApp(data_dir=data_dir)
+            async with prefill_app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause()
+                self.assertEqual(prefill_app.query_one("#input-data-dir").value, str(data_dir))
+
+            app = tui.TxBenchApp()
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause()
+                self.assertTrue(app.query_one("#rail-empty").display)
+                self.assertFalse(app.query_one("#task-list").display)
+                self.assertIn("wide", app.query_one("#workspace").classes)
+                self.assertEqual(app.theme, "txbench-night")
+                self.assertTrue(app.query_one("#btn-validate").disabled)
+
+                await pilot.click("#btn-theme")
+                await pilot.pause()
+                self.assertEqual(app.theme, "txbench-paper")
+                await pilot.press("t")
+                await pilot.pause()
+                self.assertEqual(app.theme, "txbench-night")
+
+                # Critic checkbox toggles secondary backend panel visibility even in single mode.
+                self.assertFalse(app.query_one("#panel-row").display)
+                await pilot.click("#chk-critic")
+                await pilot.pause()
+                self.assertTrue(app.query_one("#panel-row").display)
+                await pilot.click("#chk-critic")
+                await pilot.pause()
+                self.assertFalse(app.query_one("#panel-row").display)
+
+                await pilot.click("#btn-empty-open")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, tui.OpenSourceModal)
+                await pilot.click("#modal-submit")
+                await pilot.pause()
+                self.assertIn("error:", str(app.screen.query_one("#modal-error").render()))
+                await pilot.press("escape")
+                await pilot.pause()
+                self.assertNotIsInstance(app.screen, tui.OpenSourceModal)
+
+                await pilot.click("#btn-open")
+                await pilot.pause()
+                app.screen.query_one("#modal-path").value = str(manifest)
+                await pilot.click("#modal-submit")
+                await pilot.pause()
+                self.assertEqual(len(app.tasks), 1)
+                self.assertEqual(app.tasks[0].task_id, "demo_assay_01")
+
+                # Real recon keys render extension and column count.
+                await pilot.press("2")
+                await pilot.pause()
+                data_text = str(app.query_one("#data-output").render())
+                self.assertIn("assay.csv (.csv", data_text)
+                self.assertIn("2 cols", data_text)
+                self.assertIn("format: json_object", data_text)
+                self.assertNotIn("—", data_text)
+
+                # Invalid data dirs (root '/' and unknown ~user) report inline error without crashing.
+                await pilot.press("1")
+                await pilot.pause()
+                app.query_one("#input-data-dir").value = "/"
+                await pilot.press("2")
+                await pilot.pause()
+                self.assertIn("error:", str(app.query_one("#data-output").render()))
+                await pilot.press("1")
+                await pilot.pause()
+                app.query_one("#input-data-dir").value = "~nonexistent_txbench_user_xyz/data"
+                await pilot.press("2")
+                await pilot.pause()
+                self.assertIn("error:", str(app.query_one("#data-output").render()))
+
+                await pilot.click("#btn-new-task")
+                await pilot.pause()
+                self.assertEqual(app.query_one("#tabs").active, "tab-run")
+                self.assertIsNone(app._last_result)
+                self.assertTrue(app.query_one("#btn-validate").disabled)
+
+                await pilot.click("#btn-run")
+                await pilot.pause()
+                self.assertIn("error:", str(app.query_one("#status-banner").render()))
+
+                await pilot.resize_terminal(80, 24)
+                await pilot.pause()
+                self.assertIn("narrow", app.query_one("#workspace").classes)
+
+                for widget_id in ("#brand", "#source-label", "#status-banner", "#keybar"):
+                    self.assertNotIn("—", str(app.query_one(widget_id).render()))
+
+    async def test_run_edited_midrun_switch_vision_and_grandchild_cancel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir, eval_file, _ = _make_sample_workspace(root)
+            eval2 = root / "eval2.json"
+            eval2.write_text(
+                json.dumps({"id": "task_two", "task": PROMPT, "data_dir": "data"}), encoding="utf-8"
+            )
+            manifest2 = root / "manifest2.json"
+            manifest2.write_text(json.dumps({"tasks": ["eval.json", "eval2.json"]}), encoding="utf-8")
+
+            seen_cmds: list[list[str]] = []
+
+            async def fake_runner(cmd: list[str], out_file: Path) -> tuple[int, str]:
+                seen_cmds.append(list(cmd))
+                if "verify-vision" in cmd:
+                    out_file.write_text(
+                        json.dumps(
+                            [
+                                {
+                                    "backend": "claude",
+                                    "model_seen": "claude-sonnet",
+                                    "vision_verified": True,
+                                    "duration_s": 5.5,
+                                    "reason": "matched",
+                                },
+                                {
+                                    "backend": "codex",
+                                    "model_seen": "codex-default",
+                                    "vision_verified": False,
+                                    "duration_s": 8.0,
+                                    "reason": "wrong digit",
+                                },
+                            ]
+                        ),
+                        encoding="utf-8",
+                    )
+                    return 0, ""
+                await asyncio.sleep(0.05)
+                out_file.write_text(
+                    json.dumps(
+                        {
+                            "answer": {"hit": "CMP_A", "count": 1},
+                            "metadata": {
+                                "duration_s": 4.2,
+                                "cost_usd": 0.05,
+                                "tainted": False,
+                                "data_integrity_ok": True,
+                                "timed_out": False,
+                                "resolution": "primary",
+                                "prompt_version": "v3",
+                                "calls": [
+                                    {
+                                        "role": "primary",
+                                        "backend_name": "claude",
+                                        "model_seen": "claude-sonnet",
+                                        "audit_available": True,
+                                        "duration_s": 4.0,
+                                    }
+                                ],
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 0, ""
+
+            app = tui.TxBenchApp(manifest=manifest2, command_runner=fake_runner)
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause()
+                # Vision probe shows failure reason and stores verified backend in vision report.
+                await pilot.click("#btn-vision")
+                await asyncio.sleep(0.05)
+                await pilot.pause()
+                vtext = str(app.query_one("#result-output").render())
+                self.assertIn("wrong digit", vtext)
+                self.assertIsNotNone(app._vision_report_path)
+                merged = json.loads(app._vision_report_path.read_text(encoding="utf-8"))
+                verified_names = {r["backend"] for r in merged if r.get("vision_verified")}
+                self.assertEqual(verified_names, {"claude"})
+
+                # Start task 0, switch to task 1 mid-flight: task 0 gets graded pass without overwriting task 1 view.
+                await pilot.press("1")
+                await pilot.pause()
+                await pilot.click("#btn-run")
+                app._select_task(1)
+                await asyncio.sleep(0.12)
+                await pilot.pause()
+                self.assertEqual(app.tasks[0].status, "pass")
+                self.assertEqual(app.tasks[1].status, "ready")
+                self.assertIsNone(app._last_result)
+                self.assertIn("--vision-report", seen_cmds[-1])
+
+                # Validate button writes to #result-note without erasing #result-output.
+                app._select_task(0)
+                await pilot.pause()
+                await pilot.click("#btn-validate")
+                await pilot.pause()
+                self.assertIn("contract validation: valid", str(app.query_one("#result-note").render()))
+                self.assertIn("verdict: pass", str(app.query_one("#result-output").render()))
+
+                # Editing prompt on active task switches to --prompt-file + --eval-id (spec_id) and skips original grader.
+                await pilot.press("1")
+                await pilot.pause()
+                app.query_one("#input-prompt").load_text(PROMPT + "\nExtra note.")
+                await pilot.click("#btn-run")
+                await asyncio.sleep(0.12)
+                await pilot.pause()
+                self.assertIn("--prompt-file", seen_cmds[-1])
+                self.assertIn("--eval-id", seen_cmds[-1])
+                self.assertIn("custom run complete", str(app.query_one("#status-banner").render()))
+
+                # Fresh custom task (active_index=None) displays ungraded result on the result tab.
+                await pilot.click("#btn-new-task")
+                await pilot.pause()
+                app.query_one("#input-prompt").load_text(PROMPT)
+                app.query_one("#input-data-dir").value = str(data_dir)
+                await pilot.click("#btn-run")
+                await asyncio.sleep(0.12)
+                await pilot.pause()
+                self.assertIn("verdict: ungraded", str(app.query_one("#result-output").render()))
+
+            # Real detached-session grandchild that IGNORES SIGTERM is still killed via non-daemon SIGKILL.
+            pid_file = root / "grandchild.pid"
+            grandchild_py = root / "grandchild.py"
+            grandchild_py.write_text(
+                "import os, pathlib, signal, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            cli_driver = root / "cli_driver.py"
+            cli_driver.write_text(
+                "import os, pathlib, sys\n"
+                "from unittest.mock import patch\n"
+                "from txbench import backends, cli, harness\n"
+                "class SlowBackend:\n"
+                "    name = 'slow'\n"
+                "    def run(self, *a, **kw):\n"
+                f"        backends.run_process([sys.executable, {str(grandchild_py)!r}], cwd=pathlib.Path({str(root)!r}), env=dict(os.environ), timeout=30)\n"
+                "        return backends.BackendResult('slow', False)\n"
+                "with patch.object(harness, 'make_backend', return_value=SlowBackend()):\n"
+                f"    sys.exit(cli.main(['run', '--eval', {str(eval_file)!r}, '--backend', 'slow', '--no-strict-vision-gate', '--timeout', '60']))\n",
+                encoding="utf-8",
+            )
+            env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+            with subprocess.Popen(
+                [sys.executable, "-B", str(cli_driver)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                env=env,
+            ) as proc:
+                for _ in range(60):
+                    if pid_file.is_file() and pid_file.read_text().strip().isdigit():
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertTrue(pid_file.is_file())
+                grandchild_pid = int(pid_file.read_text().strip())
+                os.killpg(proc.pid, signal.SIGTERM)
+                rc = proc.wait(timeout=5)
+                self.assertEqual(rc, 143)
+            await asyncio.sleep(0.35)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(grandchild_pid, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

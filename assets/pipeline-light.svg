@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 232" width="760" height="232" role="img" aria-label="txbench execution and verification pipeline">
+  <style>
+    .idx { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 10.5px; font-weight: 700; fill: #2f6b4f; }
+    .title { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 12px; font-weight: 700; letter-spacing: 0.7px; fill: #0b1510; }
+    .item { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 10px; fill: #4c5750; }
+    .strip-tag { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 9.5px; font-weight: 700; letter-spacing: 1.1px; }
+    .strip-copy { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 10px; fill: #4c5750; }
+  </style>
+  <rect x="0.5" y="0.5" width="759" height="231" rx="8" fill="#f6f2e8" stroke="#cfc7b4" stroke-width="1"/>
+  <rect x="20" y="20" width="128" height="90" rx="4" fill="#fffdf7" stroke="#cfc7b4" stroke-width="1"/>
+  <text x="30" y="41" class="idx">01</text>
+  <text x="51" y="41" class="title">STAGE</text>
+  <line x1="30" y1="50" x2="138" y2="50" stroke="#cfc7b4" stroke-width="1"/>
+  <text x="30" y="67" class="item">copy data/</text>
+  <text x="30" y="84" class="item">SHA-256 lock</text>
+  <text x="30" y="101" class="item">opaque path</text>
+  <line x1="151" y1="65" x2="162" y2="65" stroke="#2f6b4f" stroke-width="1.3"/>
+  <polygon points="162,61.8 166.5,65 162,68.2" fill="#2f6b4f"/>
+  <rect x="168" y="20" width="128" height="90" rx="4" fill="#fffdf7" stroke="#cfc7b4" stroke-width="1"/>
+  <text x="178" y="41" class="idx">02</text>
+  <text x="199" y="41" class="title">RECON</text>
+  <line x1="178" y1="50" x2="286" y2="50" stroke="#cfc7b4" stroke-width="1"/>
+  <text x="178" y="67" class="item">tables + images</text>
+  <text x="178" y="84" class="item">&lt;EVAL_ANSWER&gt;</text>
+  <text x="178" y="101" class="item">typed fields</text>
+  <line x1="299" y1="65" x2="310" y2="65" stroke="#2f6b4f" stroke-width="1.3"/>
+  <polygon points="310,61.8 314.5,65 310,68.2" fill="#2f6b4f"/>
+  <rect x="316" y="20" width="128" height="90" rx="4" fill="#fffdf7" stroke="#cfc7b4" stroke-width="1"/>
+  <text x="326" y="41" class="idx">03</text>
+  <text x="347" y="41" class="title">VISION</text>
+  <line x1="326" y1="50" x2="434" y2="50" stroke="#cfc7b4" stroke-width="1"/>
+  <text x="326" y="67" class="item">probe.png gate</text>
+  <text x="326" y="84" class="item">no OCR or PIL</text>
+  <text x="326" y="101" class="item">verified only</text>
+  <line x1="447" y1="65" x2="458" y2="65" stroke="#2f6b4f" stroke-width="1.3"/>
+  <polygon points="458,61.8 462.5,65 458,68.2" fill="#2f6b4f"/>
+  <rect x="464" y="20" width="128" height="90" rx="4" fill="#fffdf7" stroke="#cfc7b4" stroke-width="1"/>
+  <text x="474" y="41" class="idx">04</text>
+  <text x="495" y="41" class="title">SOLVE</text>
+  <line x1="474" y1="50" x2="582" y2="50" stroke="#cfc7b4" stroke-width="1"/>
+  <text x="474" y="67" class="item">single | panel</text>
+  <text x="474" y="84" class="item">shared budget</text>
+  <text x="474" y="101" class="item">opt-in toolkit</text>
+  <line x1="595" y1="65" x2="606" y2="65" stroke="#2f6b4f" stroke-width="1.3"/>
+  <polygon points="606,61.8 610.5,65 606,68.2" fill="#2f6b4f"/>
+  <rect x="612" y="20" width="128" height="90" rx="4" fill="#fffdf7" stroke="#cfc7b4" stroke-width="1"/>
+  <text x="622" y="41" class="idx">05</text>
+  <text x="643" y="41" class="title">AUDIT</text>
+  <line x1="622" y1="50" x2="730" y2="50" stroke="#cfc7b4" stroke-width="1"/>
+  <text x="622" y="67" class="item">hash recheck</text>
+  <text x="622" y="84" class="item">tool-log taint</text>
+  <text x="622" y="101" class="item">canonical JSON</text>
+  <rect x="20" y="126" width="720" height="38" rx="4" fill="#fffdf7" stroke="#cfc7b4" stroke-width="1"/>
+  <rect x="20" y="126" width="3.5" height="38" rx="1.5" fill="#2f6b4f"/>
+  <text x="34" y="149" class="strip-tag" fill="#2f6b4f">04  ADJUDICATION</text>
+  <text x="164" y="149" class="strip-copy">panel divergence runs verify_override.py in sandbox-exec; no proof -&gt; keep primary</text>
+  <rect x="20" y="174" width="720" height="38" rx="4" fill="#fffdf7" stroke="#cfc7b4" stroke-width="1"/>
+  <rect x="20" y="174" width="3.5" height="38" rx="1.5" fill="#9a4f00"/>
+  <text x="34" y="197" class="strip-tag" fill="#9a4f00">05  FAIL-CLOSED</text>
+  <text x="164" y="197" class="strip-copy">1x contract repair in reserve; taint or SHA-256 drift clears answer -&gt; null</text>
+</svg>
