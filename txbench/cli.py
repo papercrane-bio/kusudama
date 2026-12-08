@@ -12,8 +12,8 @@ import uuid
 from dataclasses import asdict
 from pathlib import Path
 
-from .backends import make_backend, request_process_shutdown, shutdown_exit_code, verify_backend_vision
-from .graders import grade_answer
+from .backends import make_backend, request_process_shutdown, resolve_python_executable, shutdown_exit_code, verify_backend_vision
+from .graders import grade_answer, grade_eval, validate_eval_spec
 from .harness import HarnessConfig, TxBenchHarness
 
 
@@ -123,7 +123,7 @@ def _summaries(records, arms):
     return reports
 
 
-def ablate(manifest, arms, out_dir, *, timeout, repeats, vision=None):
+def ablate(manifest, arms, out_dir, *, timeout, repeats, vision=None, python_bin=None):
     tasks = json.loads(manifest.read_text())
     entries = tasks.get("tasks") if isinstance(tasks, dict) else tasks
     if not entries or not arms or repeats < 1:
@@ -141,6 +141,7 @@ def ablate(manifest, arms, out_dir, *, timeout, repeats, vision=None):
         task_id = spec.get("id", entry.get("id", path.parent.name))
         if task_id in task_inputs:
             raise ValueError(f"duplicate task id: {task_id}")
+        validate_eval_spec(spec)
         task_inputs[task_id] = (spec, data)
     from scipy.stats import t  # noqa: F401  Check the reporting dependency before any paid calls.
 
@@ -151,11 +152,15 @@ def ablate(manifest, arms, out_dir, *, timeout, repeats, vision=None):
                 "contract_reserve_s": min(
                     HarnessConfig.contract_reserve_s, opts.get("total_timeout_s", timeout) // 10
                 ),
+                **({"python_bin": python_bin} if python_bin else {}),
                 **opts,
             }
         )
         for arm, opts in arms.items()
     }
+    for cfg in configs.values():
+        if cfg.python_bin is not None:
+            cfg.python_bin = resolve_python_executable(cfg.python_bin)
     records = []
     for arm, cfg in configs.items():
         if vision is not None:
@@ -173,7 +178,7 @@ def ablate(manifest, arms, out_dir, *, timeout, repeats, vision=None):
                 except Exception as exc:  # noqa: BLE001 - Record hook failures at the trial boundary.
                     result = {"answer": None, "metadata": {"error": f"{type(exc).__name__}: {exc}"}}
                 meta = result["metadata"]
-                grade = grade_answer(result["answer"], spec["grader"])
+                grade = grade_eval(result["answer"], spec, grader_fn=grade_answer)
                 passed = is_passing_run(result["answer"], grade.passed, meta)
                 row = {
                     "arm": arm,
@@ -246,6 +251,7 @@ def main(argv=None):
     abl.add_argument("--repeats", type=int, default=1)
     for p in (run, abl):
         p.add_argument("--vision-report", type=Path, help="use verified backends from verify-vision output")
+        p.add_argument("--python", type=str, dest="python_bin", help="override scientific Python executable")
     for p in (run, probe):
         p.add_argument("--out", type=Path)
     for p in (run, abl, probe):
@@ -324,6 +330,7 @@ def main(argv=None):
                 timeout=args.timeout,
                 repeats=args.repeats,
                 vision=vision,
+                python_bin=args.python_bin,
             )
             if (code := shutdown_exit_code()) is not None:
                 raise SystemExit(code)
@@ -358,6 +365,7 @@ def main(argv=None):
                 strict_vision_gate=not args.no_strict_vision_gate,
                 total_timeout_s=args.timeout,
                 contract_reserve_s=min(HarnessConfig.contract_reserve_s, args.timeout // 10),
+                python_bin=args.python_bin,
             )
             if vision is not None:
                 cfg.vision_verified_backends = vision

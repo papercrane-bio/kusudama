@@ -23,27 +23,57 @@ from typing import Protocol
 from .contract import (
     TaskContract,
     extract_answer_from_final_response,
+    is_template_echo,
     parse_strict_json,
 )
 from .prompts import GUARD
 from .recon import hash_directory
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=16)
+def _is_scientific_python(python: str) -> bool:
+    try:
+        return not subprocess.run(
+            [python, "-I", "-c", "import numpy, pandas"],
+            timeout=10,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def resolve_python_executable(explicit: str | None = None) -> str:
+    """Resolve and validate a Python executable without collapsing venv symlinks."""
+    if explicit is None:
+        return detect_scientific_python()
+    raw = explicit.strip()
+    if not raw:
+        raise ValueError("python executable path must not be empty")
+    if "/" not in raw and os.sep not in raw and not raw.startswith((".", "~")):
+        found = shutil.which(raw)
+        if not found:
+            raise ValueError(f"python executable not found on PATH: {explicit}")
+        path = Path(found)
+    else:
+        path = Path(raw).expanduser()
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError(f"python executable not found or not executable: {explicit}")
+    return os.path.abspath(str(path))
+
+
 def detect_scientific_python() -> str:
-    for python in dict.fromkeys([sys.executable, shutil.which("python3")]):
-        if python:
-            try:
-                if not subprocess.run(
-                    [python, "-I", "-c", "import numpy, pandas"],
-                    timeout=10,
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                ).returncode:
-                    return python
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+    env_py = os.environ.get("TXBENCH_PYTHON", "").strip()
+    candidates: list[str] = []
+    if env_py:
+        resolved_env = shutil.which(env_py) if ("/" not in env_py and os.sep not in env_py and not env_py.startswith((".", "~"))) else os.path.abspath(str(Path(env_py).expanduser()))
+        if resolved_env and Path(resolved_env).is_file() and os.access(resolved_env, os.X_OK):
+            candidates.append(resolved_env)
+    candidates.extend(c for c in (sys.executable, shutil.which("python3")) if c)
+    for python in dict.fromkeys(candidates):
+        if _is_scientific_python(python):
+            return python
     return sys.executable
 
 
@@ -127,12 +157,22 @@ def audit_event_log(
     staged_ws: Path,
     repo_root: Path | None = None,
     container: bool = False,
+    allowed_executables: tuple[str, ...] = (),
 ) -> dict:
     """Inspect tool inputs, never the echoed brief, tool output, or final prose."""
     reasons = set()
     toolkit = image = decode = shell = False
     workspace = staged_ws.resolve()
     resolved_repo = repo_root.resolve() if repo_root else None
+    allowed_exact: set[Path] = set()
+    for exe in allowed_executables:
+        if not exe:
+            continue
+        try:
+            allowed_exact.add(Path(exe).expanduser().resolve())
+            allowed_exact.add(Path(os.path.abspath(str(Path(exe).expanduser()))))
+        except (OSError, RuntimeError, ValueError):
+            pass
     allowed = [
         Path(p).resolve()
         for p in (
@@ -241,6 +281,7 @@ def audit_event_log(
             if (
                 path is not None
                 and not path.is_relative_to(workspace)
+                and path not in allowed_exact
                 and os.path.exists(path)
                 and (
                     (resolved_repo and path.is_relative_to(resolved_repo))
@@ -518,7 +559,7 @@ class _CLIBackend:
     model: str | None = None
     effort: str | None = None
 
-    def _build_args(self, ws: Path, tools: str | None) -> list[str]:
+    def _build_args(self, ws: Path, tools: str | None, python_bin: str | None = None) -> list[str]:
         raise NotImplementedError
 
     def run(
@@ -530,6 +571,7 @@ class _CLIBackend:
         contract: TaskContract,
         deadline_monotonic: float,
         extra_allowed_tools: str | None = None,
+        python_bin: str | None = None,
     ) -> BackendResult:
         start = time.monotonic()
         res = BackendResult(self.name, model_requested=self.model, effort=self.effort)
@@ -538,7 +580,8 @@ class _CLIBackend:
             res.timed_out, res.error = True, "insufficient launcher budget"
             return res
         cap = max(15.0, rem - 5.0)
-        args = self._build_args(workspace_dir, extra_allowed_tools)
+        resolved_py = resolve_python_executable(python_bin)
+        args = self._build_args(workspace_dir, extra_allowed_tools, python_bin=resolved_py)
         out_json = workspace_dir / "out.json"
         out_log = workspace_dir / "out.log"
         try:
@@ -563,6 +606,7 @@ class _CLIBackend:
             stream + "\n" + log,
             staged_ws=workspace_dir,
             repo_root=Path(__file__).resolve().parents[1],
+            allowed_executables=(resolved_py,),
         )
         result: dict = {}
         last_message = ""
@@ -605,7 +649,9 @@ class _CLIBackend:
         res.answer = read_object(workspace_dir / answer_filename)
         if res.answer is None:
             try:
-                res.answer = finite_object(parse_strict_json(res.raw_text))
+                parsed_raw = finite_object(parse_strict_json(res.raw_text))
+                if parsed_raw is not None and not is_template_echo(parsed_raw):
+                    res.answer = parsed_raw
             except ValueError:
                 pass
         if res.answer is None:
@@ -644,11 +690,11 @@ class ClaudeBackend(_CLIBackend):
         self.effort = effort
         self.name = name or (f"claude:{model}" if model else "claude")
 
-    def _build_args(self, ws: Path, tools: str | None) -> list[str]:
+    def _build_args(self, ws: Path, tools: str | None, python_bin: str | None = None) -> list[str]:
         if tools is None:
             tools = self.tools
             if "Bash" not in {t.strip() for t in tools.split(",")}:
-                python_tool = f"Bash({detect_scientific_python()} *)"
+                python_tool = f"Bash({(python_bin or detect_scientific_python())} *)"
                 if python_tool not in tools:
                     tools += "," + python_tool
         args = [self.command, "-p", "--output-format", "stream-json", "--verbose", "--allowedTools", tools]
@@ -667,7 +713,7 @@ class CodexBackend(_CLIBackend):
         self.effort = effort
         self.name = name or (f"codex:{model}" if model else "codex")
 
-    def _build_args(self, ws: Path, tools: str | None) -> list[str]:
+    def _build_args(self, ws: Path, tools: str | None, python_bin: str | None = None) -> list[str]:
         args = [
             self.command,
             "exec",
@@ -695,7 +741,7 @@ class GeminiBackend(_CLIBackend):
         self.model = model
         self.name = name or (f"gemini:{model}" if model else "gemini")
 
-    def _build_args(self, ws: Path, tools: str | None) -> list[str]:
+    def _build_args(self, ws: Path, tools: str | None, python_bin: str | None = None) -> list[str]:
         args = [self.command, "-p", "", "--output-format", "stream-json", "--yolo"]
         if self.model:
             args.extend(["-m", self.model])

@@ -75,7 +75,7 @@ In `HarnessConfig`, `enable_recon`, `enable_contract_repair`, and `strict_vision
 
 ## Quickstart
 
-Install in editable mode with the terminal workstation and scientific Python stack (`numpy`, `pandas`, `scipy`, `statsmodels`, `Pillow`, `pyarrow`, `openpyxl`):
+Install in editable mode with the terminal workstation and scientific Python stack (`numpy`, `pandas`, `scipy`, `statsmodels`, `Pillow`, `pyarrow`, `openpyxl`, `h5py`):
 
 ```bash
 uv pip install -e ".[tui,bio]"
@@ -145,7 +145,7 @@ harbor run -d terminal-bench-science/terminal-bench-science@v0.1 \
 | Read-only MCP server | `txbench mcp --allow-root <dir>` | Zero-dependency stdio JSON-RPC 2.0 server exposing five read-only inspection, contract, grading, and toolkit tools plus read-only resources. |
 | Plugin emitter | `txbench install-plugin --target <host>` | Emits portable MCP and skill manifests for Claude Code, Codex, or generic MCP JSON hosts. |
 | Terminal workstation | `txbench tui` | Textual interface in Paper and Night palettes for inspecting datasets, contracts, and saved runs and managing isolated CLI subprocesses. |
-| Harbor adapter | `txbench.harbor_agent:TxBenchClaudeAgent`, `TxBenchCodexAgent` | Optional Harbor `BaseInstalledAgent` wrappers staging recon and `pharma_toolkit.py` in `/opt/txbench` without touching `/app`. |
+| Harbor adapter | `txbench.harbor_agent:TxBenchClaudeAgent`, `TxBenchCodexAgent` | Optional Harbor `BaseInstalledAgent` wrappers staging read-only bio-format recon (auto-detecting `cwd`, `/app`, `/workspace`, or `/root`) and `pharma_toolkit.py` in `/opt/txbench` without touching task workspaces. |
 
 ## Synthetic suites
 

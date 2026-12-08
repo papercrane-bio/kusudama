@@ -19,14 +19,15 @@ import threading
 from .backends import (
     AgentBackend,
     BackendResult,
+    _CLIBackend,
     audit_event_log,
     copy_data,
     data_intact,
-    detect_scientific_python,
     finite_object,
     make_backend,
     read_object,
     read_text,
+    resolve_python_executable,
     run_process,
 )
 from .contract import (
@@ -61,6 +62,7 @@ class HarnessConfig:
     vision_verified_backends: tuple[str, ...] = ()
     strict_vision_gate: bool = True
     min_step_s: float = 30
+    python_bin: str | None = None
 
 
 def answers_equivalent(a, b):
@@ -97,10 +99,44 @@ def _verify(ws, python, deadline):
     if sandbox:
         # Reads are limited to this workspace and runtime libraries. No network, child
         # processes, or writes outside scratch are needed to print computed evidence.
+        home_resolved = Path.home().resolve()
+        unsafe_roots = {
+            Path("/"),
+            Path("/private"),
+            Path("/private/var"),
+            Path("/private/var/tmp"),
+            Path("/tmp"),
+            Path("/private/tmp"),
+            home_resolved,
+            home_resolved / ".local",
+        }
+        py_paths: list[Path] = []
+        literal_paths: list[Path] = []
+        py_path = Path(python)
+        venv_root = py_path.parent.resolve().parent
+        base_root = py_path.resolve().parent.parent
+        if (
+            py_path.parent.name == "bin"
+            and venv_root not in unsafe_roots
+            and len(venv_root.parts) >= 3
+            and ((venv_root / "pyvenv.cfg").is_file() or py_path.is_symlink())
+        ):
+            py_paths.append(venv_root)
+        else:
+            literal_paths.append(py_path.resolve())
+        if (
+            base_root not in unsafe_roots
+            and len(base_root.parts) >= 3
+            and (base_root / "lib").is_dir()
+            and not base_root.is_relative_to(Path("/private/tmp"))
+            and not base_root.is_relative_to(Path("/private/var/tmp"))
+        ):
+            py_paths.append(base_root)
+        else:
+            literal_paths.append(py_path.resolve())
         roots = [
             ws.resolve(),
-            Path(python).parent.resolve().parent,  # venv pyvenv.cfg and site-packages
-            Path(python).resolve().parent.parent,  # base executable and its runtime
+            *py_paths,
             *(
                 [os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)]
                 if python == sys.executable
@@ -114,6 +150,8 @@ def _verify(ws, python, deadline):
             "/dev",
         ]
         reads = " ".join(f"(subpath {json.dumps(str(p))})" for p in roots)
+        if literal_paths:
+            reads += " " + " ".join(f"(literal {json.dumps(str(p))})" for p in dict.fromkeys(literal_paths))
         profile = (
             f"(version 1)(allow default)(deny network*)(deny process-fork)(deny file-write*)"
             f"(allow file-write* (subpath {json.dumps(str(ws.resolve()))}))"
@@ -180,7 +218,7 @@ class TxBenchHarness:
             raise ValueError("logs must be outside the answer and data directories")
         images = scan_image_files(data_dir)
         filename = "analysis_output.json" if cfg.benchmark_mode else "eval_answer.json"
-        python = detect_scientific_python()
+        python = resolve_python_executable(cfg.python_bin)
         shared = {"answer_filename": filename, "python_bin": python}
         contract = parse_task_contract(task_prompt)
         meta = {
@@ -275,9 +313,19 @@ class TxBenchHarness:
                         backends[name] = make_backend(name)
                     backend = backends[name]
                 try:
-                    res = backend.run(
-                        prompt, ws, answer_filename=filename, contract=contract, deadline_monotonic=end
-                    )
+                    if isinstance(backend, _CLIBackend):
+                        res = backend.run(
+                            prompt,
+                            ws,
+                            answer_filename=filename,
+                            contract=contract,
+                            deadline_monotonic=end,
+                            python_bin=python,
+                        )
+                    else:
+                        res = backend.run(
+                            prompt, ws, answer_filename=filename, contract=contract, deadline_monotonic=end
+                        )
                 except Exception as exc:  # noqa: BLE001 - Keep a prior answer if a model hook fails.
                     res = BackendResult(name, error=str(exc))
                 if time.monotonic() > end:
@@ -298,6 +346,7 @@ class TxBenchHarness:
                         "\n".join([res.raw_text, *logs]),
                         staged_ws=ws,
                         repo_root=self.repo_root,
+                        allowed_executables=(python,),
                     )
                     clean = data_intact(ws / "data", pre) and audit.get("data_integrity_ok", True)
                     with lock:

@@ -789,6 +789,44 @@ class LauncherTests(unittest.TestCase):
             self.assertIn(",", tools_arg)
             self.assertNotIn("Bash", {t.strip() for t in tools_arg.split(",")})
             self.assertIn(f"Bash({backends.detect_scientific_python()} *)", tools_arg)
+            # Custom python_bin outside ws propagates into Claude --allowedTools and narrow audit allowlist,
+            # while sibling files in the same outside dir still taint, and raw-response echoes are rejected.
+            with tempfile.TemporaryDirectory() as ext_tmp:
+                ext_dir = Path(ext_tmp)
+                fake_py = ext_dir / "custom_python"
+                fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                fake_py.chmod(0o755)
+                sibling = ext_dir / "secret.txt"
+                sibling.write_text("topsecret", encoding="utf-8")
+                write(
+                    ws / "out.json",
+                    [
+                        {"type": "tool_use", "name": "bash", "input": {"command": f"{fake_py} -B solve.py"}},
+                        {"type": "result", "result": '{"x": "<int>"}'},
+                    ],
+                )
+                with patch.object(backends, "run_process", return_value=(0, "", False)) as custom_proc:
+                    custom_res = backends.ClaudeBackend().run(
+                        "mock",
+                        ws,
+                        answer_filename="missing.json",
+                        contract=harness.parse_task_contract('Return EXACTLY: {"x": <int>}'),
+                        deadline_monotonic=time.monotonic() + 60,
+                        python_bin=str(fake_py),
+                    )
+                custom_tools = custom_proc.call_args.args[0][custom_proc.call_args.args[0].index("--allowedTools") + 1]
+                self.assertIn(f"Bash({fake_py} *)", custom_tools)
+                self.assertFalse(custom_res.audit["tainted"])
+                self.assertIsNone(custom_res.answer)
+                tainted_sibling = backends.audit_event_log(
+                    json.dumps({"type": "tool_use", "name": "read", "input": {"file_path": str(sibling)}}),
+                    staged_ws=ws,
+                    allowed_executables=(str(fake_py),),
+                )
+                self.assertTrue(tainted_sibling["tainted"])
+            # Invalid python_bin raises immediately instead of widening Seatbelt paths.
+            with self.assertRaises(ValueError):
+                backends.resolve_python_executable("definitely_not_a_real_python_binary_xyz")
             self.assertNotIn("README/metadata", harness.build_critic_prompt("t", {}, {}, "", answer_filename="a.json", python_bin="py"))
             self.assertIn("README/metadata", harness.build_critic_prompt("t", {}, {}, "", answer_filename="a.json", python_bin="py", enable_checklists=True))
             self.assertNotIn("README/metadata", harness.build_adjudicator_prompt("t", {}, {}, {}, answer_filename="a.json", python_bin="py"))

@@ -36,7 +36,7 @@ from textual.widgets import (
 
 from .cli import is_passing_run
 from .contract import parse_task_contract, validate_answer
-from .graders import grade_answer
+from .graders import grade_eval
 from .harness import HarnessConfig
 from .mcp_server import _validate_data_dir
 from .recon import inspect_workspace
@@ -131,7 +131,7 @@ class TaskEntry:
     data_dir: Path | None = None
     eval_path: Path | None = None
     spec_id: str | None = None
-    grader: dict[str, Any] | None = None
+    grader: dict[str, Any] | list[dict[str, Any]] | None = None
     status: str = "ready"
     source_label: str = "custom"
     result: dict[str, Any] | None = None
@@ -169,13 +169,26 @@ def _eval_default_id(eval_path: Path) -> str:
     return eval_path.parent.name if eval_path.stem == "eval" else eval_path.stem
 
 
-def _evaluate_run_pass(result: dict[str, Any], grader: dict[str, Any] | None = None) -> tuple[bool | None, dict[str, Any] | None]:
+def _extract_grader_field(spec: dict[str, Any]) -> dict[str, Any] | list[dict[str, Any]] | None:
+    if "grader" in spec and "graders" in spec:
+        return None
+    if isinstance(spec.get("grader"), dict):
+        return spec["grader"]
+    if isinstance(spec.get("graders"), list) and spec["graders"]:
+        return spec["graders"]
+    return None
+
+
+def _evaluate_run_pass(
+    result: dict[str, Any], grader: dict[str, Any] | list[dict[str, Any]] | None = None
+) -> tuple[bool | None, dict[str, Any] | None]:
     meta = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
     merged_meta = {**meta, **{k: result[k] for k in ("tainted", "timed_out", "error", "data_integrity_ok") if k in result}}
     answer = result.get("answer")
     grade_obj = result.get("grade") if isinstance(result.get("grade"), dict) else None
     if grade_obj is None and grader is not None and answer is not None:
-        grade_obj = asdict(grade_answer(answer, grader))
+        eval_spec = {"graders": grader} if isinstance(grader, list) else {"grader": grader}
+        grade_obj = asdict(grade_eval(answer, eval_spec))
 
     # Saved ablation/overnight records carry authoritative strict score/passed fields.
     if isinstance(result.get("passed"), bool):
@@ -229,7 +242,7 @@ def load_source(
                     data_dir=resolved_data,
                     eval_path=ep,
                     spec_id=str(raw_spec_id) if raw_spec_id else None,
-                    grader=spec.get("grader") if isinstance(spec.get("grader"), dict) else None,
+                    grader=_extract_grader_field(spec),
                     status="ready",
                     source_label=manifest.name,
                 )
@@ -253,7 +266,7 @@ def load_source(
                     data_dir=resolved_data,
                     eval_path=eval_path,
                     spec_id=str(raw_spec_id) if raw_spec_id else None,
-                    grader=spec.get("grader") if isinstance(spec.get("grader"), dict) else None,
+                    grader=_extract_grader_field(spec),
                     status="ready",
                     source_label=eval_path.name,
                 )

@@ -12,9 +12,16 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 _BLOCK = re.compile(r"<EVAL_ANSWER>(.*?)</EVAL_ANSWER>", re.DOTALL)
+_EVAL_TAG_ANY = re.compile(r"<EVAL_ANSWER>", re.IGNORECASE)
+_EXPLICIT_LEAD = re.compile(r"(?:return|output|respond\s+with)\s+exactly\s*:\s*(?:```(?:json)?\s*)?", re.IGNORECASE)
+_NEGATED_LEAD = re.compile(
+    r"(?:\b(?:not|never|do[^\S\n]+not|don['’]t|dont|avoid|cannot|can['’]t)\b(?:[^\S\n]+\w+){0,2}[^\S\n]+)$",
+    re.IGNORECASE,
+)
 _SCALAR = re.compile(r"\s*([\w.-]+)\s*:\s*(.+?)\s*", re.DOTALL)
 _PLACEHOLDER = re.compile(r"<[^<>\n]+>")
 _NAMES = ("eval_answer.json", "analysis_output.json")
+_MAX_SCAN_CHARS = 200_000
 
 
 @dataclass
@@ -35,10 +42,96 @@ class TaskContract:
     count_field: str | None = None
     list_field: str | None = None
     is_ambiguous: bool = True
+    requires_eval_tag: bool = True
 
     @property
     def required_keys(self) -> tuple[str, ...]:
         return tuple(self.fields)
+
+
+def _scan_balanced_object(text: str, start: int) -> str | None:
+    if start >= len(text) or text[start] != "{":
+        return None
+    depth = 0
+    in_str = False
+    escaped = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1]
+    return None
+
+
+def is_template_echo(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(is_template_echo(v) for v in value.values())
+    if isinstance(value, list):
+        return any(is_template_echo(v) for v in value)
+    return isinstance(value, str) and bool(_PLACEHOLDER.fullmatch(value))
+
+
+def _iter_top_level_objects(text: str, *, max_chars: int = _MAX_SCAN_CHARS) -> list[str]:
+    tail = text[-max_chars:] if len(text) > max_chars else text
+    stack: list[tuple[int, bool]] = []
+    kept: list[tuple[int, int]] = []
+    in_str = False
+    escaped = False
+    n = len(tail)
+    for idx, ch in enumerate(tail):
+        if in_str:
+            if ch == "\n":
+                # Strict JSON strings cannot contain raw newlines; reset after stray prose quotes.
+                in_str = False
+                escaped = False
+            elif escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            if stack and stack[-1][1]:
+                in_str = True
+        elif ch == "{":
+            j = idx + 1
+            while j < n and tail[j] in " \t\r\n":
+                j += 1
+            looks_json = j < n and tail[j] in ('"', "}")
+            stack.append((idx, looks_json))
+        elif ch == "}" and stack:
+            start, looks_json = stack.pop()
+            if looks_json:
+                while kept and kept[-1][0] > start:
+                    kept.pop()
+                kept.append((start, idx + 1))
+    return [tail[s:e] for s, e in kept]
+
+
+def _extract_explicit_json_schema(task_prompt: str) -> str | None:
+    candidates: list[str] = []
+    for match in _EXPLICIT_LEAD.finditer(task_prompt):
+        prefix = task_prompt[max(0, match.start() - 32) : match.start()]
+        if _NEGATED_LEAD.search(prefix):
+            continue
+        obj = _scan_balanced_object(task_prompt, match.end())
+        if obj and _PLACEHOLDER.search(obj):
+            candidates.append(obj)
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def parse_strict_json(raw: str) -> Any:
@@ -115,9 +208,19 @@ def _enum(prompt: str) -> tuple[str, ...]:
 
 def parse_task_contract(task_prompt: str) -> TaskContract:
     blocks = [b for b in _BLOCK.findall(task_prompt) if b.strip() not in ("", "...", "…")]
-    if len(blocks) != 1:
+    requires_eval_tag = True
+    if len(blocks) == 1:
+        block = blocks[0].strip()
+        prompt = _BLOCK.sub("", task_prompt)
+    elif len(blocks) == 0 and not _EVAL_TAG_ANY.search(task_prompt):
+        explicit = _extract_explicit_json_schema(task_prompt)
+        if explicit is None:
+            return TaskContract()
+        block = explicit.strip()
+        requires_eval_tag = False
+        prompt = task_prompt.replace(explicit, "", 1)
+    else:
         return TaskContract()
-    block = blocks[0].strip()
     if block.startswith("{"):
         # Leave quoted tokens alone; make unquoted placeholders into JSON strings.
         source = re.sub(
@@ -127,6 +230,8 @@ def parse_task_contract(task_prompt: str) -> TaskContract:
             values = parse_strict_json(re.sub(r",\s*\.\.\.\s*]", "]", source))
         except ValueError:
             return TaskContract()
+        if not isinstance(values, dict):
+            return TaskContract()
         kind = "json_object"
     else:
         scalar = _SCALAR.fullmatch(block)
@@ -135,9 +240,11 @@ def parse_task_contract(task_prompt: str) -> TaskContract:
         values, kind = {scalar[1]: scalar[2]}, "key_value_scalar"
     fields = {k: _field(v) for k, v in values.items()}
     contract = TaskContract(
-        kind, fields, is_ambiguous=not fields or any(f.kind is None for f in fields.values())
+        kind,
+        fields,
+        is_ambiguous=not fields or any(f.kind is None for f in fields.values()),
+        requires_eval_tag=requires_eval_tag,
     )
-    prompt = _BLOCK.sub("", task_prompt)
     lists = [k for k, v in fields.items() if v.kind == "list"]
     enums = _enum(prompt)
     eligible = [k for k, v in fields.items() if v.kind in ("str", "list", None)]
@@ -221,11 +328,6 @@ def validate_answer(answer: Any, contract: TaskContract) -> list[str]:
 def extract_answer_from_final_response(
     text: str, contract: TaskContract, *, strict: bool = True
 ) -> dict | None:
-    def template_echo(value):
-        if isinstance(value, (dict, list)):
-            return any(template_echo(v) for v in (value.values() if isinstance(value, dict) else value))
-        return isinstance(value, str) and _PLACEHOLDER.fullmatch(value)
-
     for block in reversed(_BLOCK.findall(text)):
         try:
             if contract.format_kind == "key_value_scalar" and (m := _SCALAR.fullmatch(block)):
@@ -240,10 +342,21 @@ def extract_answer_from_final_response(
                 obj = {m[1]: val}
             else:
                 obj = parse_strict_json(block)
-            if not template_echo(obj) and not validate_answer(obj, contract if strict else TaskContract()):
+            if not is_template_echo(obj) and not validate_answer(obj, contract if strict else TaskContract()):
                 return obj
         except ValueError:
             continue
+    if not contract.requires_eval_tag and contract.format_kind == "json_object" and contract.fields:
+        required = set(contract.fields)
+        for cand in reversed(_iter_top_level_objects(text)):
+            try:
+                obj = parse_strict_json(cand)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict) or not required.issubset(obj):
+                continue
+            if not is_template_echo(obj) and not validate_answer(obj, contract if strict else TaskContract()):
+                return obj
     return None
 
 

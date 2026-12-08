@@ -158,6 +158,142 @@ class Graders(unittest.TestCase):
                 r = self.grade(kind, ans, children=children)
                 self.assertEqual((r.passed, r.score), (False, 0))
 
+    def test_cross_benchmark_graders_and_grade_eval(self):
+        # Plural graders[] via grade_eval (multi-grader eval spec)
+        multi_spec = {
+            "graders": [
+                {"type": "numeric_tolerance", "config": {"ground_truth": {"n": 2}, "tolerances": {"n": {"type": "absolute", "value": 0}}}},
+                {"type": "multiple_choice", "config": {"answer_field": "answer", "correct_answer": "GENE_A"}},
+            ]
+        }
+        full_pass = graders.grade_eval({"n": 2, "answer": "gene_a"}, multi_spec)
+        self.assertTrue(full_pass.passed)
+        self.assertEqual(full_pass.score, 1.0)
+        partial = graders.grade_eval({"n": 2, "answer": "GENE_B"}, multi_spec)
+        self.assertFalse(partial.passed)
+        self.assertAlmostEqual(partial.score, 0.5)
+        self.assertFalse(graders.grade_eval({"n": 2}, {}).passed)
+        # Reject specs carrying both grader and graders, and drop non-finite answers.
+        both_spec = {"grader": multi_spec["graders"][0], "graders": multi_spec["graders"]}
+        self.assertFalse(graders.grade_eval({"n": 2, "answer": "GENE_A"}, both_spec).passed)
+        nan_grade = graders.grade_eval({"n": float("nan"), "answer": "GENE_A"}, multi_spec)
+        self.assertFalse(nan_grade.passed)
+        self.assertIsNone(nan_grade.agent_answer)
+        # Numeric ground-truth labels remain valid in grade_eval, and OverflowError fails closed.
+        self.assertTrue(
+            graders.grade_eval(
+                {"k": [1, 2]},
+                {"grader": {"type": "label_set_jaccard", "config": {"answer_field": "k", "ground_truth_labels": [1, 2]}}},
+            ).passed
+        )
+        self.assertFalse(
+            graders.grade_eval(
+                {"answer": 1},
+                {"grader": {"type": "interval_match", "config": {"min": 0, "max": 10**400}}},
+            ).passed
+        )
+        # Non-dict tolerance entry and malformed marker child fail closed without crashing.
+        self.assertFalse(
+            graders.grade_eval(
+                {"n": 1},
+                {"grader": {"type": "numeric_tolerance", "config": {"ground_truth": {"n": 1}, "tolerances": {"n": 0.1}}}},
+            ).passed
+        )
+        bad_marker_child = {"type": "marker_gene_precision_recall", "config": {"canonical_markers": 5}}
+        self.assertFalse(
+            self.grade(
+                "average_of",
+                {"a": "X"},
+                children=[
+                    {"type": "multiple_choice", "config": {"answer_field": "a", "correct_answer": "X"}},
+                    bad_marker_child,
+                ],
+                pass_rule="min_passing",
+                min_passing_children=1,
+            ).passed
+        )
+
+        # average_of with weighted points, pass rules, score_scale, and fail-closed guards
+        c1 = {"type": "multiple_choice", "points": 3, "config": {"answer_field": "a", "correct_answer": "X"}}
+        c2 = {"type": "multiple_choice", "points": 1, "config": {"answer_field": "b", "correct_answer": "Y"}}
+        avg_min = self.grade("average_of", {"a": "X", "b": "Z"}, children=[c1, c2], pass_rule="min_passing", min_passing_children=1)
+        self.assertTrue(avg_min.passed)
+        self.assertAlmostEqual(avg_min.score, 0.75)
+        avg_pts = self.grade("average_of", {"a": "X", "b": "Z"}, children=[c1, c2], pass_rule="score_threshold", score_threshold=3.0)
+        self.assertTrue(avg_pts.passed)
+        avg_norm_fail = self.grade(
+            "average_of", {"a": "Z", "b": "Y"}, children=[c1, c2], pass_rule="score_threshold", score_threshold=0.75, score_scale="normalized"
+        )
+        self.assertFalse(avg_norm_fail.passed)
+        self.assertAlmostEqual(avg_norm_fail.score, 0.25)
+        # Fail closed on zero thresholds, overflow weights, and malformed child specs
+        self.assertFalse(self.grade("average_of", {}, children=[c1, c2], pass_rule="min_passing", min_passing_children=0).passed)
+        self.assertFalse(self.grade("average_of", {}, children=[c1, c2], pass_rule="score_threshold", score_threshold=0).passed)
+        huge1 = {**c1, "points": 1e308}
+        huge2 = {**c2, "points": 1e308}
+        self.assertFalse(self.grade("average_of", {"a": "X", "b": "Y"}, children=[huge1, huge2]).passed)
+        bad_child = {"type": "misspelled_grader", "config": {}}
+        self.assertFalse(
+            self.grade("average_of", {"a": "X"}, children=[c1, bad_child], pass_rule="min_passing", min_passing_children=1).passed
+        )
+        bad_range_child = {"type": "numeric_range", "config": {"ground_truth": {"n": 1}}}
+        self.assertFalse(
+            self.grade("average_of", {"a": "X", "n": 1}, children=[c1, bad_range_child], pass_rule="min_passing", min_passing_children=1).passed
+        )
+
+        # distribution_comparison
+        dist_cfg = {
+            "ground_truth": {"total_cells": 1000, "cell_type_distribution": {"T": 60.0, "B": 40.0}},
+            "tolerances": {"total_cells": {"value": 10}, "cell_type_percentages": {"value": 3.0}},
+        }
+        self.assertTrue(self.grade("distribution_comparison", {"total_cells": 1005, "cell_type_distribution": {"T": 62.0, "B": 38.0}}, **dist_cfg).passed)
+        self.assertFalse(self.grade("distribution_comparison", {"total_cells": 1050, "cell_type_distribution": {"T": 60.0, "B": 40.0}}, **dist_cfg).passed)
+        self.assertFalse(self.grade("distribution_comparison", {"total_cells": 1000, "cell_type_distribution": {"T": 60.0}}, **dist_cfg).passed)
+
+        # longest_subsequence (including bool vs int distinction and work limit)
+        lcs_cfg = {
+            "answer_field": "chain",
+            "ground_truth": [["A", "up"], ["B", "down"], ["C", "up"]],
+            "scoring": {"pass_threshold": 0.66},
+        }
+        r_lcs = self.grade("longest_subsequence", {"chain": [[" a ", "UP"], ["c", "up"]]}, **lcs_cfg)
+        self.assertTrue(r_lcs.passed)
+        self.assertAlmostEqual(r_lcs.score, 2 / 3)
+        self.assertFalse(self.grade("longest_subsequence", {"chain": [["c", "up"], ["a", "up"]]}, **lcs_cfg).passed)
+        self.assertFalse(
+            self.grade("longest_subsequence", {"chain": [[True]]}, answer_field="chain", ground_truth=[[1]]).passed
+        )
+        self.assertFalse(
+            self.grade("longest_subsequence", {"chain": [[9007199254740993]]}, answer_field="chain", ground_truth=[[9007199254740992]]).passed
+        )
+        big_seq = [["x"]] * 1001
+        self.assertFalse(
+            self.grade("longest_subsequence", {"chain": big_seq}, answer_field="chain", ground_truth=big_seq).passed
+        )
+
+        # interval_match & string_match (strict types and malformed spec rejection)
+        self.assertTrue(self.grade("interval_match", {"answer": 0.076}, interval="(0.07,0.08)").passed)
+        self.assertTrue(self.grade("interval_match", {"answer": "0.07"}, interval="(0.07,0.08)").passed)
+        self.assertFalse(self.grade("interval_match", {"answer": 0.07}, interval="(0.07,0.08)", strict_open=True).passed)
+        self.assertTrue(self.grade("interval_match", {"answer": "1.52"}, interval="[1.50, 1.54]", strict_open=True).passed)
+        self.assertFalse(self.grade("interval_match", {"answer": 1.60}, interval="(1.50,1.54)").passed)
+        self.assertFalse(self.grade("interval_match", {"answer": "0.07"}, interval="(0.07,0.08)", inclusive="false").passed)
+        self.assertFalse(self.grade("interval_match", {"answer": "0.07%%%"}, interval="(0.07,0.08)").passed)
+        self.assertFalse(self.grade("interval_match", {"answer": "1_0"}, min=0, max=20).passed)
+        self.assertTrue(self.grade("string_match", {"answer": "28%"}, expected="28").passed)
+        self.assertTrue(self.grade("string_match", {"answer": 337}, expected="337").passed)
+        self.assertTrue(self.grade("string_match", {"answer": "4.82"}, expected="4.8", relative_tolerance=0.01).passed)
+        self.assertFalse(self.grade("string_match", {"answer": "5.5"}, expected="4.8", relative_tolerance=0.01).passed)
+        for bad_sm in [
+            {"expected_values": "ABC"},
+            {"expected": None},
+            {"expected": float("nan")},
+            {"expected": ""},
+            {"expected": "%"},
+            {"expected": "x", "case_sensitive": "false"},
+        ]:
+            self.assertFalse(self.grade("string_match", {"answer": "A"}, **bad_sm).passed)
+
 
 class TempCase(unittest.TestCase):
     def setUp(self):
@@ -301,6 +437,148 @@ class Recon(TempCase):
         self.assertTrue(all("error" in f for f in info["files"][1:]))
         self.assertNotIn(self.root.name, json.dumps(info))
 
+    def test_bioinformatics_formats_and_str_paths(self):
+        import h5py
+        import openpyxl
+
+        # Synthetic .h5ad without .X (counts in layers) and categorical obs group
+        h5ad = self.root / "panel.h5ad"
+        with h5py.File(h5ad, "w") as f:
+            obs = f.create_group("obs")
+            obs.attrs["_index"] = "_index"
+            obs.create_dataset("_index", data=[b"c1", b"c2", b"c3"])
+            cat = obs.create_group("batch")
+            cat.create_dataset("codes", data=[0, 1, 0])
+            var = f.create_group("var")
+            var.attrs["_index"] = "_index"
+            var.create_dataset("_index", data=[b"g1", b"g2"])
+            layers = f.create_group("layers")
+            layers.create_dataset("Raw_Molecules", shape=(3, 2), dtype="i4")
+            obsm = f.create_group("obsm")
+            obsm.create_dataset("spatial", shape=(3, 2), dtype="f4")
+
+        # Generic .h5
+        h5 = self.root / "generic.h5"
+        with h5py.File(h5, "w") as f:
+            f.create_dataset("counts", shape=(4, 5), dtype="i4")
+
+        # .vcf.gz, .mtx.gz, .faa, .fastq.gz, .bed, .fai, .xlsx
+        with gzip.open(self.root / "calls.vcf.gz", "wt", encoding="utf-8") as gz:
+            gz.write(
+                "##fileformat=VCFv4.2\n"
+                "##INFO=<ID=SVTYPE,Number=1,Type=String>\n"
+                "##FORMAT=<ID=GT,Number=1,Type=String>\n"
+                "##contig=<ID=chr1,length=1000>\n"
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
+                "chr1\t100\t.\tA\tG\t99\tPASS\tSVTYPE=SNP\tGT\t0/1\t0/0\n"
+            )
+        with gzip.open(self.root / "matrix.mtx.gz", "wt", encoding="utf-8") as gz:
+            gz.write("%%MatrixMarket matrix coordinate integer general\n%\n10 5 12\n1 1 3\n")
+        (self.root / "ortholog.faa").write_text(">sp1\nACDE\nFGHI\n>sp2\nACDE\n", encoding="utf-8")
+        with gzip.open(self.root / "reads.fastq.gz", "wt", encoding="utf-8") as gz:
+            gz.write("@r1\nACGTAC\n+\nIIIIII\n@r2\nTGCA\n+\nIIII\n")
+        (self.root / "regions.bed").write_text("track name=t\nchr1\t10\t20\tp1\n", encoding="utf-8")
+        (self.root / "genome.fai").write_text("chr1\t248956422\t52\t60\t61\n", encoding="utf-8")
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Results"
+        ws.append(["gene", "log2fc"])
+        ws.append(["TP53", -1.4])
+        wb.save(self.root / "table.xlsx")
+
+        # String path input must work cleanly across recon helpers.
+        report = recon.inspect_workspace(str(self.root))
+        self.assertEqual(recon.scan_image_files(str(self.root)), [])
+        self.assertIn("panel.h5ad", recon.hash_directory(str(self.root)))
+        self.assertTrue(report["has_omics"] and report["has_genomics"] and report["has_tables"])
+        by_path = {f["path"]: f for f in report["files"]}
+
+        self.assertEqual(by_path["panel.h5ad"]["n_obs"], 3)
+        self.assertEqual(by_path["panel.h5ad"]["n_vars"], 2)
+        self.assertFalse(by_path["panel.h5ad"]["has_X"])
+        self.assertEqual(by_path["panel.h5ad"]["layers"], ["Raw_Molecules"])
+        self.assertEqual(by_path["panel.h5ad"]["obsm"], ["spatial"])
+        self.assertEqual(by_path["generic.h5"]["hdf5_keys"], ["counts"])
+        self.assertEqual(by_path["calls.vcf.gz"]["sample_count"], 2)
+        self.assertEqual(by_path["calls.vcf.gz"]["info_fields"], ["SVTYPE"])
+        self.assertEqual(by_path["calls.vcf.gz"]["contig_count"], 1)
+        self.assertEqual((by_path["matrix.mtx.gz"]["n_rows"], by_path["matrix.mtx.gz"]["n_cols"], by_path["matrix.mtx.gz"]["nnz"]), (10, 5, 12))
+        self.assertEqual((by_path["ortholog.faa"]["headers_in_head"], by_path["ortholog.faa"]["first_seq_length"]), (2, 8))
+        self.assertEqual((by_path["reads.fastq.gz"]["records_in_head"], by_path["reads.fastq.gz"]["first_read_length"]), (2, 6))
+        self.assertEqual(by_path["regions.bed"]["column_count"], 4)
+        self.assertEqual(by_path["genome.fai"]["column_count"], 5)
+        self.assertEqual(by_path["table.xlsx"]["sheets"], ["Results"])
+        self.assertEqual(by_path["table.xlsx"]["columns"], ["gene", "log2fc"])
+
+        with patch.dict("sys.modules", {"h5py": None, "openpyxl": None}):
+            missing = recon.inspect_workspace(self.root)
+        missing_by_path = {f["path"]: f for f in missing["files"]}
+        self.assertEqual(missing_by_path["panel.h5ad"]["error"], "ModuleNotFoundError")
+        self.assertEqual(missing_by_path["table.xlsx"]["error"], "ModuleNotFoundError")
+
+    def test_bio_recon_isolation_bounds_and_edge_cases(self):
+        import zipfile
+        import h5py
+
+        # HDF5 ExternalLink must never leak outside targets; AnnData column-order wins over underscore filtering.
+        outside = self.root.parent / f"{self.root.name}_outside_secret.h5"
+        try:
+            with h5py.File(outside, "w") as out_f:
+                out_f.create_dataset("secret_key", data=[1, 2, 3])
+            with h5py.File(self.root / "linked.h5", "w") as f:
+                f["ext"] = h5py.ExternalLink(str(outside), "/")
+                f["dangling"] = h5py.SoftLink("/missing")
+                f.create_dataset("ok", data=[1, 2])
+            with h5py.File(self.root / "anndata_order.h5ad", "w") as f:
+                obs = f.create_group("obs")
+                obs.attrs["_index"] = "cell_id"
+                obs.attrs["column-order"] = [b"_batch", b"value"]
+                obs.create_dataset("cell_id", data=[b"c1", b"c2"])
+                obs.create_dataset("_batch", data=[0, 1])
+                obs.create_dataset("value", data=[1.0, 2.0])
+                var = f.create_group("var")
+                var.attrs["_index"] = "_index"
+                var.create_dataset("_index", data=[b"g1"])
+
+            # Wrapped FASTQ, zero-length FASTQ, PLINK binary .bed, cut FASTA/VCF, and oversized sharedStrings.xml .xlsx.
+            (self.root / "wrapped.fastq").write_text("@r1\nAC\nGT\n+\nII\nII\n@r2\nTT\n+\nII\n", encoding="utf-8")
+            (self.root / "zero_len.fastq").write_text("@r1\nACGT\n+\nIIII\n@r2\n\n+\n\n\n", encoding="utf-8")
+            (self.root / "plink.bed").write_bytes(b"\x6c\x1b\x01\x00\xff\xfe")
+            (self.root / "long.fasta").write_text(">chr1\n" + ("A" * 500) + "\n", encoding="utf-8")
+            (self.root / "cut.vcf").write_text("##fileformat=VCFv4.2\n" + ("##contig=<ID=c1>\n" * 5) + "##INFO=<ID=ALLELE_FREQ,Type=Float>\n", encoding="utf-8")
+            with h5py.File(self.root / "scalar_order.h5ad", "w") as f:
+                obs = f.create_group("obs")
+                obs.attrs["_index"] = "_index"
+                obs.attrs["column-order"] = "batch"
+                obs.create_dataset("_index", data=[b"c1"])
+                var = f.create_group("var")
+                var.attrs["_index"] = "_index"
+                var.attrs["column-order"] = h5py.Empty("f")
+                var.create_dataset("_index", data=[b"g1"])
+            with zipfile.ZipFile(self.root / "bomb.xlsx", "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("xl/sharedStrings.xml", "<sst>" + ("a" * 200_000) + "</sst>")
+
+            rep = recon.inspect_workspace(self.root, max_text_bytes=128)
+            raw_json = json.dumps(rep)
+            self.assertNotIn("secret_key", raw_json)
+            self.assertTrue(rep["truncated"])
+            by_path = {f["path"]: f for f in rep["files"]}
+            self.assertEqual(by_path["linked.h5"]["hdf5_summary"]["ext"]["kind"], "ExternalLink")
+            self.assertEqual(by_path["linked.h5"]["hdf5_summary"]["dangling"]["kind"], "SoftLink")
+            self.assertEqual(by_path["linked.h5"]["hdf5_summary"]["ok"]["kind"], "dataset")
+            self.assertEqual(by_path["anndata_order.h5ad"]["obs_columns"], ["_batch", "value"])
+            self.assertEqual(by_path["anndata_order.h5ad"]["n_obs"], 2)
+            self.assertEqual(by_path["scalar_order.h5ad"]["obs_columns"], ["batch"])
+            self.assertEqual(by_path["scalar_order.h5ad"]["var_columns"], [])
+            self.assertEqual((by_path["wrapped.fastq"]["records_in_head"], by_path["wrapped.fastq"]["first_read_length"]), (2, 4))
+            self.assertEqual((by_path["zero_len.fastq"]["records_in_head"], by_path["zero_len.fastq"]["first_read_length"]), (2, 4))
+            self.assertEqual(by_path["plink.bed"]["binary_format"], "plink_bed")
+            self.assertIsNone(by_path["long.fasta"]["first_seq_length"])
+            self.assertEqual(by_path["cut.vcf"]["info_fields"], [])
+            self.assertEqual(by_path["bomb.xlsx"]["skipped_reason"], "workbook_exceeds_uncompressed_limit")
+        finally:
+            outside.unlink(missing_ok=True)
+
 
 class Contracts(TempCase):
     @staticmethod
@@ -418,6 +696,58 @@ class Contracts(TempCase):
             contract.extract_answer_from_final_response("<EVAL_ANSWER>value: low</EVAL_ANSWER>", c),
             {"value": "low"},
         )
+
+    def test_explicit_json_schema_without_eval_tag(self):
+        prompt = (
+            "Compute gut butyrate capacity trends.\n\n"
+            "Return EXACTLY:\n"
+            '{"trend": <float>, "n_genes": <int>}\n'
+        )
+        c = contract.parse_task_contract(prompt)
+        self.assertEqual(c.format_kind, "json_object")
+        self.assertFalse(c.is_ambiguous)
+        self.assertFalse(c.requires_eval_tag)
+        self.assertEqual(list(c.fields), ["trend", "n_genes"])
+        self.assertEqual(contract.validate_answer({"trend": -0.69, "n_genes": 18}, c), [])
+        self.assertTrue(contract.validate_answer({"trend": "bad", "n_genes": 18}, c))
+        self.assertEqual(
+            contract.extract_answer_from_final_response('Result:\n```json\n{"trend": -0.69, "n_genes": 18}\n```', c),
+            {"trend": -0.69, "n_genes": 18},
+        )
+        self.assertEqual(
+            contract.extract_answer_from_final_response('Final answer: {"trend": -0.69, "n_genes": 18}', c),
+            {"trend": -0.69, "n_genes": 18},
+        )
+        self.assertIsNone(
+            contract.extract_answer_from_final_response('{"trend": "<float>", "n_genes": "<int>"}', c)
+        )
+        # Outer top-level object wins over nested dict, unrelated dicts rejected even when strict=False,
+        # negated directives / competing templates / <EVAL_ANSWER> placeholders stay strict, and linear on pathological braces.
+        nested_resp = 'Answer: {"trend": -0.69, "n_genes": 18, "detail": {"trend": 0.0, "n_genes": 1}}'
+        self.assertEqual(contract.extract_answer_from_final_response(nested_resp, c), {"trend": -0.69, "n_genes": 18, "detail": {"trend": 0.0, "n_genes": 1}})
+        self.assertIsNone(contract.extract_answer_from_final_response('Prose {} and {"meta": {"a": 1}}', c, strict=False))
+        self.assertTrue(contract.parse_task_contract('Do not return exactly: {"x": <int>}. Explain in prose.').is_ambiguous)
+        self.assertTrue(contract.parse_task_contract('Don’t return exactly: {"x": <int>}.').is_ambiguous)
+        self.assertTrue(contract.parse_task_contract('Do not ever return exactly: {"x": <int>}.').is_ambiguous)
+        self.assertFalse(contract.parse_task_contract('Do not include markdown\nReturn EXACTLY: {"x": <int>}').is_ambiguous)
+        self.assertEqual(
+            contract.extract_answer_from_final_response(r'\boxed{{"trend": -0.69, "n_genes": 18}}', c),
+            {"trend": -0.69, "n_genes": 18},
+        )
+        self.assertEqual(
+            contract.extract_answer_from_final_response('The gel was {5" wide}, final: {"trend": -0.69, "n_genes": 18}', c),
+            {"trend": -0.69, "n_genes": 18},
+        )
+        self.assertEqual(
+            contract.extract_answer_from_final_response(
+                'Draft:\n```json\n{"trend": 0.1, "n_genes": 1}\n```\nFinal: {"trend": -0.69, "n_genes": 18}', c
+            ),
+            {"trend": -0.69, "n_genes": 18},
+        )
+        self.assertTrue(contract.parse_task_contract('Return EXACTLY: {"a": <int>}\nReturn EXACTLY: {"b": <int>}').is_ambiguous)
+        placeholder_tag = contract.parse_task_contract('Use <EVAL_ANSWER>...</EVAL_ANSWER>.\nReturn EXACTLY: {"x": <int>}')
+        self.assertTrue(placeholder_tag.requires_eval_tag)
+        self.assertIsNone(contract.extract_answer_from_final_response("{" * 50_000, c))
 
     def test_atomic_canonical_write_and_clear(self):
         for benchmark, name in [

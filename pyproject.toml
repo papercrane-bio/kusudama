@@ -21,6 +21,7 @@ bio = [
     "Pillow",
     "pyarrow",
     "openpyxl",
+    "h5py",
 ]
 dev = ["textual>=8.0.0"]
 

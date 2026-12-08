@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .contract import parse_task_contract, validate_answer
-from .graders import grade_answer
+from .graders import grade_answer, grade_eval
 from .recon import inspect_workspace
 
 SERVER_NAME = "txbench"
@@ -95,8 +95,8 @@ TOOLS = [
             "properties": {
                 "answer": {"description": "Candidate JSON object (or null for missing answer)."},
                 "grader_spec": {
-                    "type": "object",
-                    "description": "Grader specification with 'type' and optional 'config'.",
+                    "type": ["object", "array"],
+                    "description": "Grader specification object with 'type' and optional 'config', or a non-empty list of grader specs.",
                 },
             },
             "required": ["answer", "grader_spec"],
@@ -295,11 +295,17 @@ def call_tool(
         if "answer" not in args:
             raise ValueError("answer is required")
         grader_spec = args.get("grader_spec")
-        if not isinstance(grader_spec, dict) or not isinstance(grader_spec.get("type"), str):
-            raise ValueError("grader_spec must be an object with a string 'type'")
         answer = args["answer"]
         if answer is not None and not isinstance(answer, dict):
             raise ValueError("answer must be a JSON object or null")
+        if isinstance(grader_spec, list):
+            if not grader_spec or not all(
+                isinstance(item, dict) and isinstance(item.get("type"), str) for item in grader_spec
+            ):
+                raise ValueError("grader_spec list must contain objects with string 'type'")
+            return asdict(grade_eval(answer, {"graders": grader_spec}))
+        if not isinstance(grader_spec, dict) or not isinstance(grader_spec.get("type"), str):
+            raise ValueError("grader_spec must be an object with a string 'type'")
         return asdict(grade_answer(answer, grader_spec))
 
     if name == "txbench_toolkit_info":

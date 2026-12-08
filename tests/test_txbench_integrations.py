@@ -186,6 +186,24 @@ class McpServerTests(unittest.TestCase):
             self.assertTrue(graded["passed"])
             self.assertEqual(graded["score"], 1.0)
 
+            multi_graded = mcp_server.call_tool(
+                "txbench_grade_answer",
+                {
+                    "answer": {"hit": "CMP_A", "count": 1},
+                    "grader_spec": [
+                        {"type": "multiple_choice", "config": {"answer_field": "hit", "correct_answer": "CMP_A"}},
+                        {
+                            "type": "numeric_tolerance",
+                            "config": {"ground_truth": {"count": 1}, "tolerances": {"count": {"type": "absolute", "value": 0}}},
+                        },
+                    ],
+                },
+            )
+            self.assertTrue(multi_graded["passed"])
+            self.assertEqual(multi_graded["score"], 1.0)
+            with self.assertRaises(ValueError):
+                mcp_server.call_tool("txbench_grade_answer", {"answer": {}, "grader_spec": []})
+
             tk_list = mcp_server.call_tool("txbench_toolkit_info", {})
             self.assertEqual(tk_list["count"], 9)
             for fn in tk_list["functions"]:
@@ -406,6 +424,72 @@ class PluginAndCliTests(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertTrue(json.loads(buf.getvalue())["dry_run"])
 
+    def test_cli_ablate_plural_graders_and_python_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_sample_workspace(root)
+            multi_eval = root / "multi_eval.json"
+            multi_eval.write_text(
+                json.dumps(
+                    {
+                        "id": "multi_grader_demo",
+                        "task": PROMPT,
+                        "data_dir": "data",
+                        "graders": [
+                            {"type": "multiple_choice", "config": {"answer_field": "hit", "correct_answer": "CMP_A"}},
+                            {
+                                "type": "numeric_tolerance",
+                                "config": {
+                                    "ground_truth": {"count": 1},
+                                    "tolerances": {"count": {"type": "absolute", "value": 0}},
+                                },
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            multi_manifest = root / "multi_manifest.json"
+            multi_manifest.write_text(json.dumps({"tasks": [{"eval_path": "multi_eval.json"}]}), encoding="utf-8")
+            prompt_capture = root / "seen_prompt.txt"
+
+            def multi_solver(prompt, ws, *args):
+                prompt_capture.write_text(prompt, encoding="utf-8")
+                return backends.BackendResult(
+                    "mock", True, {"hit": "CMP_A", "count": 1}, audit={"audit_available": True}
+                )
+
+            with patch.object(harness, "make_backend", return_value=backends.CallableBackend(multi_solver)):
+                rc = cli.main(
+                    [
+                        "ablate",
+                        "--manifest",
+                        str(multi_manifest),
+                        "--arms",
+                        "recon",
+                        "--python",
+                        "/usr/bin/python3",
+                        "--out-dir",
+                        str(root / "multi_out"),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            rep = json.loads((root / "multi_out/ablation_report.json").read_text())
+            self.assertEqual(rep["arms"]["recon"]["task_pass_rate"], 1.0)
+            self.assertIn("/usr/bin/python3", prompt_capture.read_text(encoding="utf-8"))
+
+            # Preflight must reject a manifest with a missing grader before any solver call.
+            bad_eval = root / "bad_eval.json"
+            bad_eval.write_text(json.dumps({"id": "bad", "task": PROMPT, "data_dir": "data"}), encoding="utf-8")
+            bad_manifest = root / "bad_manifest.json"
+            bad_manifest.write_text(json.dumps({"tasks": [{"eval_path": "bad_eval.json"}]}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                cli.ablate(bad_manifest, {"recon": {}}, root / "bad_out", timeout=60, repeats=1)
+            with self.assertRaises(ValueError):
+                cli.ablate(
+                    multi_manifest, {"recon": {}}, root / "bad_py_out", timeout=60, repeats=1, python_bin="/nope/py"
+                )
+
 
 @unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
 class TuiClickThroughTests(unittest.IsolatedAsyncioTestCase):
@@ -436,6 +520,30 @@ class TuiClickThroughTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(entries), 1)
             self.assertEqual(entries[0].status, "fail")
             self.assertIn("verdict: fail", tui.format_result_summary(entries[0].result))
+
+            # Plural graders[] eval loads and grades cleanly in TUI helper.
+            multi_eval = rdir / "plural_eval.json"
+            (rdir / "data").mkdir()
+            multi_eval.write_text(
+                json.dumps(
+                    {
+                        "id": "plural_tui",
+                        "task": PROMPT,
+                        "data_dir": "data",
+                        "graders": [
+                            {"type": "multiple_choice", "config": {"answer_field": "hit", "correct_answer": "CMP_A"}},
+                            {"type": "numeric_tolerance", "config": {"ground_truth": {"count": 1}}},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded_plural, _ = tui.load_source(eval_path=multi_eval)
+            passed, grade_obj = tui._evaluate_run_pass(
+                {"answer": {"hit": "CMP_A", "count": 1}, "metadata": {}}, loaded_plural[0].grader
+            )
+            self.assertTrue(passed)
+            self.assertTrue(grade_obj["passed"])
 
     async def test_empty_state_modal_theme_responsive_inspection_and_data_dir_prefill(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -723,6 +831,34 @@ class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(harbor_agent._parse_recon_stdout("not json"))
         self.assertIsNone(harbor_agent._parse_recon_stdout('{"other": 1}'))
+
+        # Execute the generated remote recon command end-to-end against real files.
+        pkg_dir = str(Path(harbor_agent.__file__).resolve().parent)
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            (troot / "assay.csv").write_text("x,y\n1,2\n", encoding="utf-8")
+            for mode in ("auto", str(troot)):
+                cmd = harbor_agent._recon_command(mode, remote_dir=pkg_dir)
+                proc = subprocess.run(cmd, shell=True, cwd=str(troot), capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                parsed = harbor_agent._parse_recon_stdout(proc.stdout)
+                self.assertIsNotNone(parsed)
+                self.assertEqual(parsed["total_files"], 1)
+                self.assertTrue(parsed["has_tables"])
+                self.assertIn("recon_root", parsed)
+            # auto mode from '/' must never walk the filesystem root.
+            root_proc = subprocess.run(
+                harbor_agent._recon_command("auto", remote_dir=pkg_dir),
+                shell=True,
+                cwd="/",
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(root_proc.returncode, 0, root_proc.stderr)
+            root_parsed = harbor_agent._parse_recon_stdout(root_proc.stdout)
+            if root_parsed is not None:
+                self.assertNotEqual(root_parsed.get("recon_root"), "/")
 
         if not harbor_agent.HAS_HARBOR:
             with self.assertRaises(ImportError):

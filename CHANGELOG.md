@@ -2,6 +2,13 @@
 
 All notable changes to `txbench` are recorded in this file.
 
+## Unreleased
+
+- Multi-format computational biology workspace reconnaissance (`txbench/recon.py`): bounded inspection for `.h5ad` and `.h5` (hard-link-only AnnData metadata, `column-order`, missing `.X`, `layers`, `obsm` via `h5py`), `.mtx`/`.mtx.gz` MatrixMarket headers, `.vcf`/`.vcf.gz`, `.bed`/`.gtf`/`.gff`/`.gff3`/`.fai` (skipping PLINK binary `.bed`), `.fa`/`.fasta`/`.faa`/`.fna`/`.fq`/`.fastq` (plain, gzipped, and wrapped FASTQ), and zip-size-bounded `.xlsx` sheets via `openpyxl`, plus `str` or `Path` inputs.
+- Expanded deterministic scoring (`txbench/graders.py`, `txbench/cli.py`, `txbench/mcp_server.py`, `txbench/tui.py`): added `grade_eval` and `validate_eval_spec` for single `grader` or plural `graders[]` eval specs, plus `average_of`, `distribution_comparison`, `longest_subsequence`, `interval_match`, and `string_match`.
+- Explicit JSON schema contract parsing (`txbench/contract.py`): parse unambiguous affirmative `Return EXACTLY:` JSON schema templates without `<EVAL_ANSWER>` tags and extract matching top-level JSON objects in linear time.
+- Harbor workspace auto-detection and sandbox Python override (`txbench/harbor_agent.py`, `txbench/harness.py`, `txbench/cli.py`, `txbench/backends.py`): fixed `Path` coercion in Harbor remote recon, added `recon_dir="auto"` (`cwd`, `/app`, `/workspace`, `/root`, skipping `/`), and added validated `python_bin` / `--python` / `TXBENCH_PYTHON` propagated into CLI tool allowlists and narrow audit allowlists.
+
 ## 0.2.0
 
 Initial standalone release of `txbench`.

@@ -4,7 +4,7 @@ This file records the working rules for coding agents editing `txbench`.
 
 ## Environment and tests
 
-Use a Python environment that has `textual`, `numpy`, `pandas`, `scipy`, `statsmodels`, `Pillow`, `pyarrow`, and `openpyxl` installed, then run the full offline suite:
+Use a Python environment that has `textual`, `numpy`, `pandas`, `scipy`, `statsmodels`, `Pillow`, `pyarrow`, `openpyxl`, and `h5py` installed (`uv pip install -e ".[tui,bio]"`), then run the full offline suite:
 
 ```bash
 python -B -m unittest discover -s tests

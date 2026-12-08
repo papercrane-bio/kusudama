@@ -43,10 +43,12 @@ def build_harbor_instruction(
         )
     contract = parse_task_contract(instruction)
     if contract.fields:
-        additions.append(
+        label = (
             "Parsed <EVAL_ANSWER> fields (the task instruction takes precedence): "
-            + ", ".join(contract.fields)
+            if contract.requires_eval_tag
+            else "Parsed output fields (the task instruction takes precedence): "
         )
+        additions.append(label + ", ".join(contract.fields))
     if toolkit_dir:
         additions.append(
             f"{TOOLKIT_GUIDE}\n"
@@ -59,12 +61,61 @@ def build_harbor_instruction(
     return instruction.rstrip() + "\n\n---\n" + "\n\n".join(additions) + "\n"
 
 
-def _recon_command(recon_dir: str, remote_dir: str = REMOTE_TXBENCH_DIR) -> str:
-    script = (
-        f"import json, sys; sys.path.insert(0, {remote_dir!r}); "
-        f"from recon import inspect_workspace; "
-        f"print(json.dumps(inspect_workspace({recon_dir!r}, max_files=100, skip_hidden=True), allow_nan=False))"
-    )
+def _recon_command(recon_dir: str = "auto", remote_dir: str = REMOTE_TXBENCH_DIR) -> str:
+    trim_lines = [
+        "def _emit(rep, root_str):",
+        "    rep['recon_root'] = root_str",
+        "    for key in ('files', 'image_files'):",
+        "        while len(json.dumps(rep, allow_nan=False)) > 50000 and rep.get(key):",
+        "            rep[key].pop()",
+        "            rep['truncated'] = True",
+        "    print(json.dumps(rep, allow_nan=False))",
+    ]
+    if recon_dir == "auto":
+        script = "\n".join(
+            [
+                "import json, os, sys",
+                "from pathlib import Path",
+                f"sys.path.insert(0, {remote_dir!r})",
+                "from recon import inspect_workspace",
+                *trim_lines,
+                "seen, cands = set(), []",
+                "for raw in (os.getcwd(), '/app', '/workspace', '/root'):",
+                "    p = Path(raw)",
+                "    if p.is_dir():",
+                "        rp = os.path.realpath(p)",
+                "        if rp != '/' and rp not in seen:",
+                "            seen.add(rp)",
+                "            cands.append(p)",
+                "target, target_root, fallback, fallback_root = None, None, None, None",
+                "for p in cands:",
+                "    try:",
+                "        rep = inspect_workspace(p, max_files=100, skip_hidden=True)",
+                "    except Exception:",
+                "        continue",
+                "    if fallback is None:",
+                "        fallback, fallback_root = rep, str(p)",
+                "    if rep['total_files'] > 0:",
+                "        target, target_root = rep, str(p)",
+                "        break",
+                "if target is not None:",
+                "    _emit(target, target_root)",
+                "elif fallback is not None:",
+                "    _emit(fallback, fallback_root)",
+            ]
+        )
+    else:
+        script = "\n".join(
+            [
+                "import json, sys",
+                "from pathlib import Path",
+                f"sys.path.insert(0, {remote_dir!r})",
+                "from recon import inspect_workspace",
+                *trim_lines,
+                f"rep = inspect_workspace(Path({recon_dir!r}), max_files=100, skip_hidden=True)",
+                f"_emit(rep, {recon_dir!r})",
+            ]
+        )
     return f"python3 -I -B -c {shlex.quote(script)}"
 
 
@@ -100,8 +151,8 @@ if HAS_HARBOR:
             description="Append the preclinical pharmacology advisory checklist to the instruction.",
         )
         recon_dir: str = Field(
-            default="/app",
-            description="Container path scanned by workspace reconnaissance.",
+            default="auto",
+            description="Container path scanned by workspace reconnaissance ('auto' checks cwd, /app, /workspace, /root).",
         )
 
     class TxBenchCodexOptions(CodexOptions):
@@ -118,8 +169,8 @@ if HAS_HARBOR:
             description="Append the preclinical pharmacology advisory checklist to the instruction.",
         )
         recon_dir: str = Field(
-            default="/app",
-            description="Container path scanned by workspace reconnaissance.",
+            default="auto",
+            description="Container path scanned by workspace reconnaissance ('auto' checks cwd, /app, /workspace, /root).",
         )
 
     class _TxBenchHarborMixin:
@@ -146,7 +197,7 @@ if HAS_HARBOR:
         async def _collect_recon(self, environment: BaseEnvironment) -> dict[str, Any] | None:
             if not self._opt("enable_recon", True):
                 return None
-            recon_dir = str(self._opt("recon_dir", "/app"))
+            recon_dir = str(self._opt("recon_dir", "auto"))
             try:
                 result = await self.exec_as_agent(  # type: ignore[attr-defined]
                     environment,
