@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kusudama"
+version = "0.2.0"
+description = "Kusudama by Papercrane. An agent harness, read-only MCP server, and terminal workstation for preclinical pharmacology."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+tui = ["textual>=8.0.0"]
+harbor = ["harbor>=0.25.0"]
+bio = [
+    "numpy",
+    "pandas",
+    "scipy",
+    "statsmodels",
+    "Pillow",
+    "pyarrow",
+    "openpyxl",
+    "h5py",
+]
+dev = ["textual>=8.0.0"]
+
+[project.scripts]
+kusudama = "kusudama.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["kusudama*"]
+
+[tool.setuptools.package-data]
+kusudama = ["ARCHITECTURE.md"]
