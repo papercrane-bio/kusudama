@@ -459,7 +459,9 @@ class OpenSourceModal(ModalScreen[dict[str, Path | None] | None]):
 
 
 class TxBenchApp(App[None]):
-    """Terminal workstation for txbench."""
+    """Orizuru terminal workstation."""
+
+    TITLE = "Orizuru"
 
     ENABLE_COMMAND_PALETTE = False
 
@@ -970,7 +972,7 @@ class TxBenchApp(App[None]):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="topbar"):
-            yield Static("txbench", id="brand", markup=False)
+            yield Static("Orizuru", id="brand", markup=False)
             yield Static(self.source_name, id="source-label", markup=False)
             with Horizontal(id="topbar-actions"):
                 yield Button("open", id="btn-open", classes="topbar-btn")

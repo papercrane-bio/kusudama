@@ -1,6 +1,6 @@
-# Architecture
+# Orizuru architecture
 
-`txbench` is a modular, deterministic evaluation harness, opt-in preclinical pharmacology toolkit, read-only MCP server, and terminal workstation. It runs programmatically through `run_task(task_prompt, work_dir)` and from the terminal through `txbench` (`python -B -m txbench`).
+Orizuru includes a deterministic evaluation harness, opt-in preclinical pharmacology toolkit, read-only MCP server, and terminal workstation. It runs programmatically through `run_task(task_prompt, work_dir)` and from the terminal through `txbench` (`python -B -m txbench`).
 
 ## Core design boundaries
 

@@ -1,4 +1,4 @@
-"""Command line entry points for isolated runs and paired ablations."""
+"""Orizuru by Papercrane. Run isolated tasks and compare harness configurations."""
 
 from __future__ import annotations
 

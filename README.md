@@ -1,16 +1,16 @@
 <div align="center">
 
-<picture>
+<h1><picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg">
-  <img src="assets/wordmark-light.svg" alt="txbench" width="320">
-</picture>
+  <img src="assets/wordmark-light.svg" alt="Orizuru" width="320">
+</picture></h1>
 
 <br/>
 
-Deterministic evaluation harness, opt-in pharmacology toolkit, read-only MCP server, and terminal workstation for preclinical assay analysis.
+**Orizuru** is Papercrane’s agent harness for therapeutics research, starting with preclinical pharmacology. It gives a model an isolated copy of the assay data, tools to inspect it, and a way to check its answer. The name means “folded crane” in Japanese.
 
-Built for datasets where silent errors spoil conclusions: 384-well edge evaporation, unbound exposure unit mismatches, unverified microscopy readers, and ungrounded prose overrides.
+On the twelve released TxBench-PP tasks, the 24-turn configuration used fewer tokens than the default in all 24 paired comparisons. Both solved 8/12 tasks in the first comparison. In the fresh replication, the 24-turn configuration solved 7/12 and the default solved 8/12. [Results by task](benchmarks/results/2026-12-09/efficiency/README.md) · [Run with Latch’s evaluator](benchmarks/results/2026-12-09/efficiency/OPERATOR.md)
 
 <br/>
 
@@ -21,7 +21,7 @@ Built for datasets where silent errors spoil conclusions: 384-well edge evaporat
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/workspace-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="assets/workspace-light.png">
-  <img src="assets/workspace-light.png" alt="txbench terminal workstation inspecting holdout_s8_multiplex_if_image with multiplex IF panel dimensions, assay metadata, and parsed JSON contract" width="920">
+  <img src="assets/workspace-light.png" alt="Orizuru terminal workstation inspecting holdout_s8_multiplex_if_image with multiplex IF panel dimensions, assay metadata, and parsed JSON contract" width="920">
 </picture>
 
 <sub><code>txbench tui</code> inspecting <code>holdout_s8_multiplex_if_image</code> in Paper and Night palettes: multiplex IF panel dimensions, metadata, and typed contract fields.</sub>
@@ -34,7 +34,7 @@ Built for datasets where silent errors spoil conclusions: 384-well edge evaporat
 
 General coding agents frequently fail preclinical pharmacology tasks in ways that look plausible in prose. They overwrite raw plate files, coerce booleans or `NaN` values into JSON answers, skip pixel inspection on microscopy panels when an image tool silently drops pixels, or talk themselves out of a correct hit list during revision.
 
-`txbench` isolates each run in a fresh temporary copy of the dataset, enforces finite typed `<EVAL_ANSWER>` contracts, verifies native pixel delivery with a live probe before trusting a backend on images, and requires an executable sandboxed script before any secondary solver can override a primary answer.
+Orizuru isolates each run in a fresh temporary copy of the dataset, enforces finite typed `<EVAL_ANSWER>` contracts, verifies native pixel delivery with a live probe before trusting a backend on images, and requires an executable sandboxed script before any secondary solver can override a primary answer.
 
 ## Preclinical toolkit
 
@@ -61,7 +61,7 @@ In `HarnessConfig`, `enable_recon`, `enable_contract_repair`, and `strict_vision
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/pipeline-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/pipeline-light.svg">
-  <img src="assets/pipeline-light.svg" alt="txbench five-stage isolated execution and verification pipeline: stage, recon, vision, solve, audit, plus sandboxed adjudication and fail-closed repair" width="820">
+  <img src="assets/pipeline-light.svg" alt="Orizuru five-stage isolated execution and verification pipeline: stage, recon, vision, solve, audit, plus sandboxed adjudication and fail-closed repair" width="820">
 </picture>
 
 </div>
@@ -74,6 +74,15 @@ In `HarnessConfig`, `enable_recon`, `enable_contract_repair`, and `strict_vision
 - Fail-closed publishing: strict JSON parsing rejects `NaN`, `Infinity`, `1e999`, and booleans in numeric fields. Any audit taint or data integrity drift clears both answer files and returns `null`.
 
 ## Quickstart
+
+Orizuru uses the `txbench` Python package and command. Clone the public repository and create an environment.
+
+```bash
+git clone https://github.com/papercrane-bio/txbench.git
+cd txbench
+uv venv
+source .venv/bin/activate
+```
 
 Install in editable mode with the terminal workstation and scientific Python stack (`numpy`, `pandas`, `scipy`, `statsmodels`, `Pillow`, `pyarrow`, `openpyxl`, `h5py`):
 

@@ -1,6 +1,6 @@
-# Run the PaperCrane comparison with Latch’s EvalRunner
+# Run Orizuru with Latch’s EvalRunner
 
-Use the same Claude Code binary, model, effort, data and time limit for both configurations. The example uses Python with PaperCrane installed from this release and `latch-eval-tools==0.4.54`. The measured CLI was 2.1.341.
+Use the same Claude Code binary, model, effort, data and time limit for both configurations. The example uses Python with the `txbench` package installed from the [tested Orizuru revision](https://github.com/papercrane-bio/txbench/commit/01373cbde0e3450a16bf5885aff6ae33a3b00913) and `latch-eval-tools==0.4.54`. The measured CLI was 2.1.341.
 
 From the repository root, point the comparison launcher at the real Claude binary before changing `PATH`. The launcher selects high effort for both runs, ignores local settings and disables session persistence.
 

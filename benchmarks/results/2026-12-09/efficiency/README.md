@@ -1,4 +1,4 @@
-# PaperCrane efficiency on TxBench-PP
+# Orizuru on TxBench-PP
 
 The first comparison produced the same eight passes and four misses on all twelve released examples. Setting a 24-turn budget reduced gross tokens and estimated cost on every example. In a fresh paired run, the default earned 8/12 clean passes and the 24-turn configuration earned 7/12. Gross token use fell 47.92%. Estimated cost fell 29.87%. The fresh run missed the prespecified test for claiming lower resource use at preserved accuracy.
 
@@ -11,7 +11,7 @@ Across both comparisons, the wrapper used fewer gross tokens in 24/24 task pairs
 | Fresh paired run | Default | 8/12 | 8/12 | 3,287,452 | $4.7796 | 108 | 70.56 s |
 | Fresh paired run | 24 turns | 7/12 | 7/12 | 1,712,117 | $3.3519 | 103 | 65.09 s |
 
-Both configurations requested Claude Opus 5.5 at high effort through PaperCrane’s native Claude Code runner. Grader passes use Latch’s answer checks. A clean pass also requires an intact dataset, an available tool audit, successful completion and the requested model throughout. All resource totals include failed attempts. Gross tokens count new input, cache reads, cache writes and output. Costs are provider estimates.
+Both configurations requested Claude Opus 5.5 at high effort through Orizuru’s native Claude Code runner. Grader passes use Latch’s answer checks. A clean pass also requires an intact dataset, an available tool audit, successful completion and the requested model throughout. All resource totals include failed attempts. Gross tokens count new input, cache reads, cache writes and output. Costs are provider estimates.
 
 In the first comparison, 10/12 attempts in each configuration used only the requested model. Those were the same ten tasks. Both configurations passed eight of them, and gross tokens fell from 2,245,755 to 1,036,501. In the fresh run, the corresponding model counts were 9/12 for default and 10/12 for the 24-turn configuration. Each task ran once per configuration per study. The first study reused earlier control runs. The second scheduled both configurations anew in a fixed, interleaved order. [Comparison table](comparison.csv) · [Paired counts](pair-counts.csv)
 

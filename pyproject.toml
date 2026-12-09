@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "txbench"
 version = "0.2.0"
-description = "Preclinical pharmacology agent harness, read-only MCP server, and terminal workstation."
+description = "Orizuru by Papercrane. An agent harness, read-only MCP server, and terminal workstation for preclinical pharmacology."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
