@@ -1,0 +1,19 @@
+study,arm,tasks,attempts,graded_correct,clean_correct,turns,gross_tokens,cost,seconds
+"Pilot, four new tasks",stock,4,8,8,8,35,837010,1.25365500000000006,134.537
+"Pilot, four new tasks",bounded,4,8,8,8,27,255466,0.51083359999999998,116.095
+"Pilot, four released tasks",stock,4,8,7,6,75,2847384,4.70637580000000046,1084.519
+"Pilot, four released tasks",bounded,4,8,5,5,,,,773.353
+"Pilot, all eight tasks",stock,8,16,15,14,110,3684394,5.96003080000000052,1219.056
+"Pilot, all eight tasks",bounded,8,16,13,13,,,,889.448
+"Confirmation, eight remaining released tasks",stock,8,8,5,5,72,1911269,3.02537979999999991,486.552
+"Confirmation, eight remaining released tasks",bounded,8,8,4,4,50,686527,1.85335890000000005,371.675
+"Tight budget, all twelve released tasks",stock,12,12,8,8,114,3549348,5.70749390000000037,1094.668
+"Tight budget, all twelve released tasks",bounded,12,12,7,7,72,1149298,3.20165499999999991,706.159
+"Wider budget, all twelve released tasks",stock,12,12,8,8,114,3549348,5.70749390000000037,1094.668
+"Wider budget, all twelve released tasks",headroom,12,12,8,8,95,1605564,3.52971570000000019,739.744
+"Wider budget, fresh paired replication",stock,12,12,8,8,108,3287452,4.77962149999999958,846.731
+"Wider budget, fresh paired replication",bounded,12,12,7,7,103,1712117,3.35193440000000001,781.116
+"First comparison, IDs in ranked export",stock,10,10,6,6,101,3108222,5.10813150000000037,1029.607
+"First comparison, IDs in ranked export",headroom,10,10,6,6,87,1418393,3.10065530000000019,687.813
+"Fresh replication, IDs in ranked export",stock,10,10,6,6,96,2892143,4.20216869999999963,787.183
+"Fresh replication, IDs in ranked export",bounded,10,10,6,6,92,1484813,3.09595879999999999,726.108

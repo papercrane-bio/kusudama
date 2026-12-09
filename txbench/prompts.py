@@ -49,7 +49,8 @@ def _context(task, python):
 
 
 def build_solver_prompt(
-    task_prompt, recon_report, contract, *, answer_filename, python_bin, enable_checklists, enable_toolkit
+    task_prompt, recon_report, contract, *, answer_filename, python_bin, enable_checklists, enable_toolkit,
+    max_turns=None, benchmark_mode=False,
 ):
     parts = [_context(task_prompt, python_bin), f"Inventory: {json.dumps(recon_report)}"]
     if enable_checklists:
@@ -58,11 +59,17 @@ def build_solver_prompt(
         parts.append(TOOLKIT_GUIDE)
     if contract.fields:
         parts.append(f"Parsed field names (task takes precedence): {', '.join(contract.fields)}")
-    parts.append(
-        "Consolidate exploration, computation, and edge-case checks into 2 to 4 self-contained Python "
-        f"scripts rather than dozens of tiny commands. Write a provisional finite JSON answer to "
-        f"{answer_filename} once core checks pass, refine if needed, and summarize the computed evidence."
-    )
+    if max_turns is not None:
+        output = (f"Write the complete finite JSON answer to {answer_filename}." if benchmark_mode else
+                  "If the task requires no file, return the complete finite JSON answer directly.")
+        parts.append(f"Within {max_turns} turns, batch related inspection and calculation, write every "
+                     f"requested artifact, and finish promptly in the requested format. {output}")
+    else:
+        parts.append(
+            "Consolidate exploration, computation, and edge-case checks into 2 to 4 self-contained Python "
+            f"scripts rather than dozens of tiny commands. Write a provisional finite JSON answer to "
+            f"{answer_filename} once core checks pass, refine if needed, and summarize the computed evidence."
+        )
     return "\n\n".join(parts)
 
 

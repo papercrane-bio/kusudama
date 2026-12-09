@@ -15,10 +15,11 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Protocol
+from typing import BinaryIO, Protocol
 
 from .contract import (
     TaskContract,
@@ -95,6 +96,9 @@ class BackendResult:
     error: str | None = None
     audit: dict = field(default_factory=dict)
     log_paths: dict[str, str] = field(default_factory=dict)
+    result_subtype: str | None = None
+    captured_logs: dict[str, bytes] = field(default_factory=dict, repr=False)
+    models_reported: list[str] = field(default_factory=list)
 
 
 class AgentBackend(Protocol):
@@ -406,6 +410,7 @@ def run_process(
     input_text: str | None = None,
     stdout_path: Path | None = None,
     stderr_path: Path | None = None,
+    output_handles: tuple[BinaryIO, BinaryIO] | None = None,
 ):
     """Capture output and stop the whole process group on timeout, Ctrl-C, or SIGTERM."""
     # A detached descendant retaining stdout must not keep communicate() blocked.
@@ -431,6 +436,8 @@ def run_process(
                 stderr_handle = subprocess.DEVNULL
             else:
                 stderr_handle = subprocess.STDOUT
+            if output_handles is not None:
+                stdout_handle, stderr_handle = output_handles
             proc = subprocess.Popen(
                 args,
                 cwd=cwd,
@@ -470,6 +477,8 @@ def run_process(
                 out_file.close()
             if err_file is not None:
                 err_file.close()
+        if output_handles is not None:
+            return proc.returncode, "", timed_out  # The caller owns and reads both handles.
         if stdout_path is not None:
             captured = read_text(stderr_path)[-64 * 1024 :] if stderr_path is not None else ""
         else:
@@ -563,6 +572,7 @@ class CallableBackend:
 
 
 class _CLIBackend:
+    max_turns: int | None = None
     command: str = ""
     name: str = ""
     model: str | None = None
@@ -591,25 +601,35 @@ class _CLIBackend:
         cap = max(15.0, rem - 5.0)
         resolved_py = resolve_python_executable(python_bin)
         args = self._build_args(workspace_dir, extra_allowed_tools, python_bin=resolved_py)
-        out_json = workspace_dir / "out.json"
-        out_log = workspace_dir / "out.log"
+        capped = self.max_turns is not None
         try:
-            rc, diagnostic, timeout = run_process(
-                args,
-                cwd=workspace_dir,
-                env=os.environ.copy(),
-                timeout=cap,
-                input_text=brief_text,
-                stdout_path=out_json,
-                stderr_path=out_log,
-            )
+            with ExitStack() as stack:
+                if capped:
+                    # Keep launcher output anonymous until the process has finished.
+                    handles = {n: stack.enter_context(tempfile.TemporaryFile()) for n in ("out.json", "out.log")}
+                    outputs = {"output_handles": tuple(handles.values())}
+                else:
+                    paths = {n: workspace_dir / n for n in ("out.json", "out.log", "out-last.txt")}
+                    outputs = {"stdout_path": paths["out.json"], "stderr_path": paths["out.log"]}
+                rc, diagnostic, timeout = run_process(
+                    args, cwd=workspace_dir, env=os.environ.copy(), timeout=cap, input_text=brief_text, **outputs
+                )
+                res.timed_out = timeout or rc in (124, 142, -signal.SIGALRM)
+                if capped:
+                    for handle in handles.values():
+                        handle.seek(0)
+                    res.captured_logs = {n: handle.read() for n, handle in handles.items()}
+                    stream = res.captured_logs["out.json"].decode(errors="replace")
+                    log = res.captured_logs["out.log"].decode(errors="replace")
+                    final_text = ""
+                else:
+                    res.log_paths = {n: str(p) for n, p in paths.items() if p.is_file() and not p.is_symlink()}
+                    stream, log = read_text(paths["out.json"]), read_text(paths["out.log"])
+                    final_text = read_text(paths["out-last.txt"]).strip()
         except OSError as exc:
-            res.error = f"launch failed: {exc}"
+            res.duration_s = time.monotonic() - start
+            res.error = f"launch or output capture failed: {exc}"
             return res
-        paths = {n: workspace_dir / n for n in ("out.json", "out.log", "out-last.txt")}
-        res.log_paths = {n: str(p) for n, p in paths.items() if p.is_file() and not p.is_symlink()}
-        stream = read_text(paths["out.json"])
-        log = read_text(paths["out.log"])
         stream_events = list(_events(stream))
         res.audit = audit_event_log(
             stream + "\n" + log,
@@ -636,7 +656,7 @@ class _CLIBackend:
                 result = e
         res.model_seen = result.get("model") or res.model_seen or self.model
         res.raw_text = (
-            read_text(paths["out-last.txt"]).strip()
+            final_text
             or next((s for k in ("response", "summary", "result") if isinstance(s := result.get(k), str) and s), "")
             or last_message.strip()
         )
@@ -651,8 +671,11 @@ class _CLIBackend:
             and type(usage.get("output_tokens", 0)) is int
         ):
             res.tokens = usage["input_tokens"] + usage.get("output_tokens", 0)
+        if isinstance(self, ClaudeBackend) and ("input_tokens" in usage or self.max_turns is not None):
+            counts = (usage.get("input_tokens"), usage.get("output_tokens"),
+                      usage.get("cache_creation_input_tokens", 0), usage.get("cache_read_input_tokens", 0))
+            res.tokens = sum(counts) if all(type(n) is int and n >= 0 for n in counts) else None
         res.turns = result.get("num_turns", usage.get("model_calls"))
-        res.timed_out = timeout or rc in (124, 142, -signal.SIGALRM)
         status = result.get("status")
         res.refused = bool(result.get("safety_stops")) or status == "refused"
         res.answer = read_object(workspace_dir / answer_filename)
@@ -686,6 +709,29 @@ class _CLIBackend:
                 "\n".join(filter(None, (extra, diagnostic.strip(), log.strip()[-1600:])))
                 or f"launcher status {rc}: {status}"
             )
+        if self.max_turns is not None:
+            billed = result.get("modelUsage")
+            models = set(billed) if isinstance(billed, dict) else set()
+            for event in stream_events:
+                if isinstance(event, dict) and event.get("type") == "assistant":
+                    message = event.get("message")
+                    if isinstance(message, dict) and isinstance(message.get("model"), str):
+                        models.add(message["model"])
+            res.models_reported = sorted(models)
+            res.result_subtype = result.get("subtype")
+            res.turns = result.get("num_turns")  # Includes the terminal turn on a forced cutoff.
+            if type(res.turns) is not int:
+                res.turns = None
+            if type(res.cost_usd) not in (int, float) or not math.isfinite(res.cost_usd) or res.cost_usd < 0:
+                res.cost_usd = None
+            if result.get("type") != "result" or res.result_subtype != "success":
+                res.error = res.result_subtype or res.error or "missing Claude result subtype"
+            elif res.turns is None or not 1 <= res.turns <= self.max_turns:
+                res.error = "missing or out-of-budget Claude num_turns"
+            elif res.tokens is None or res.cost_usd is None:
+                res.error = "missing or invalid Claude usage"
+            if res.error:
+                res.success, res.answer = False, None
         res.duration_s = time.monotonic() - start
         return res
 
@@ -694,7 +740,11 @@ class ClaudeBackend(_CLIBackend):
     command = "claude"
     tools = "Bash(python3 *),Bash(ls *),Bash(head *),Bash(wc *),Read,Write,Edit,Glob,Grep"
 
-    def __init__(self, *, model: str | None = None, effort: str | None = None, name: str | None = None):
+    def __init__(self, *, model: str | None = None, effort: str | None = None, name: str | None = None,
+                 max_turns: int | None = None):
+        if max_turns is not None and (type(max_turns) is not int or max_turns < 1):
+            raise ValueError("max_turns must be a positive integer")
+        self.max_turns = max_turns
         self.model = model
         self.effort = effort
         self.name = name or (f"claude:{model}" if model else "claude")
@@ -707,6 +757,10 @@ class ClaudeBackend(_CLIBackend):
                 if python_tool not in tools:
                     tools += "," + python_tool
         args = [self.command, "-p", "--output-format", "stream-json", "--verbose", "--allowedTools", tools]
+        if self.max_turns is not None:
+            args.extend(["--max-turns", str(self.max_turns), "--tools", "Bash,Read,Write,Edit,Glob,Grep",
+                         "--strict-mcp-config", "--disable-slash-commands", "--safe-mode",
+                         "--disallowedTools", "Agent,Task,Workflow"])
         if self.model:
             args.extend(["--model", self.model])
         if self.effort:

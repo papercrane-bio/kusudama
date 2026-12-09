@@ -1,5 +1,7 @@
 # Development results, December 9, 2026
 
+A separate Claude Code trial measured accuracy, tokens, estimated cost and elapsed time with fixed turn limits. [Efficiency results](efficiency/README.md)
+
 Field verification changed no pass/fail outcomes across 27 matched model and task combinations. Both the full wrapper and the verification variant passed 23/27. The minimal wrapper passed 24/27. These local runs used public development examples and independently authored quantitative tasks. LatchBio’s ranked TxBench-PP evaluation has 100 tasks. [Results by model and dataset](model-comparisons.csv) · [Official leaderboard](https://benchmarks.bio/txbench)
 
 | Tasks | Model | Minimal | Full | Full with verification |

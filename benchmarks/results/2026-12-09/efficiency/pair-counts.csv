@@ -1,0 +1,37 @@
+study,metric,pairs,complete,candidate_lower,tied,candidate_higher
+"Pilot, four new tasks",turns,8,8,5,2,1
+"Pilot, four new tasks",gross_tokens,8,8,8,0,0
+"Pilot, four new tasks",cost,8,8,8,0,0
+"Pilot, four new tasks",seconds,8,8,5,0,3
+"Pilot, four released tasks",turns,8,7,7,0,0
+"Pilot, four released tasks",gross_tokens,8,7,7,0,0
+"Pilot, four released tasks",cost,8,7,7,0,0
+"Pilot, four released tasks",seconds,8,8,7,0,1
+"Pilot, all eight tasks",turns,16,15,12,2,1
+"Pilot, all eight tasks",gross_tokens,16,15,15,0,0
+"Pilot, all eight tasks",cost,16,15,15,0,0
+"Pilot, all eight tasks",seconds,16,16,12,0,4
+"Confirmation, eight remaining released tasks",turns,8,8,7,1,0
+"Confirmation, eight remaining released tasks",gross_tokens,8,8,8,0,0
+"Confirmation, eight remaining released tasks",cost,8,8,8,0,0
+"Confirmation, eight remaining released tasks",seconds,8,8,7,0,1
+"Tight budget, all twelve released tasks",turns,12,12,11,1,0
+"Tight budget, all twelve released tasks",gross_tokens,12,12,12,0,0
+"Tight budget, all twelve released tasks",cost,12,12,12,0,0
+"Tight budget, all twelve released tasks",seconds,12,12,11,0,1
+"Wider budget, all twelve released tasks",turns,12,12,10,0,2
+"Wider budget, all twelve released tasks",gross_tokens,12,12,12,0,0
+"Wider budget, all twelve released tasks",cost,12,12,12,0,0
+"Wider budget, all twelve released tasks",seconds,12,12,11,0,1
+"Wider budget, fresh paired replication",turns,12,12,6,2,4
+"Wider budget, fresh paired replication",gross_tokens,12,12,12,0,0
+"Wider budget, fresh paired replication",cost,12,12,11,0,1
+"Wider budget, fresh paired replication",seconds,12,12,9,0,3
+"First comparison, IDs in ranked export",turns,10,10,8,0,2
+"First comparison, IDs in ranked export",gross_tokens,10,10,10,0,0
+"First comparison, IDs in ranked export",cost,10,10,10,0,0
+"First comparison, IDs in ranked export",seconds,10,10,9,0,1
+"Fresh replication, IDs in ranked export",turns,10,10,5,2,3
+"Fresh replication, IDs in ranked export",gross_tokens,10,10,10,0,0
+"Fresh replication, IDs in ranked export",cost,10,10,9,0,1
+"Fresh replication, IDs in ranked export",seconds,10,10,7,0,3

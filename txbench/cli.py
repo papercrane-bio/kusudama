@@ -167,6 +167,8 @@ def ablate(manifest, arms, out_dir, *, timeout, repeats, vision=None, python_bin
         if vision is not None:
             cfg.vision_verified_backends = vision
         saved_config = asdict(cfg)
+        if cfg.max_turns is None:
+            del saved_config["max_turns"]
         if not cfg.enable_field_verification:
             del saved_config["enable_field_verification"]  # Preserve legacy arm configurations.
         for task_id, (spec, data) in task_inputs.items():
@@ -236,6 +238,7 @@ def main(argv=None):
     run.add_argument("--eval-id", type=str)
     run.add_argument("--mode", choices=("single", "panel"), default="single")
     run.add_argument("--backend", default=HarnessConfig.primary_backend)
+    run.add_argument("--max-turns", type=int, help="whole-task turn budget for one native Claude session")
     run.add_argument("--secondary-backend", default=HarnessConfig.secondary_backend)
     run.add_argument("--adjudicator-backend", default=HarnessConfig.adjudicator_backend)
     run.add_argument("--no-strict-vision-gate", action="store_true")
@@ -361,6 +364,7 @@ def main(argv=None):
             cfg = HarnessConfig(
                 mode=args.mode,
                 primary_backend=args.backend,
+                max_turns=args.max_turns,
                 secondary_backend=args.secondary_backend,
                 adjudicator_backend=args.adjudicator_backend,
                 enable_toolkit=args.toolkit,

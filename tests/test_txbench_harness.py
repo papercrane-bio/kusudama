@@ -56,6 +56,140 @@ class HarnessTests(unittest.TestCase):
             },
         )
 
+    @patch.object(backends, "run_process")
+    def test_max_turns_rejects_unenforceable_controls(self, launch):
+        for options in [*({"max_turns": n} for n in (True, 0, -1, 1.5, "2")),
+                        {"mode": "panel"}, {"enable_critic": True}, {"primary_backend": "codex"}]:
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                cfg = HarnessConfig(**{"max_turns": 1, **options})
+                harness.TxBenchHarness(cfg).run(TASK, self.data)
+        with self.assertRaises(ValueError):
+            run_task(TASK, self.work, config=HarnessConfig(max_turns=1), backends={"claude": constant({})})
+        launch.assert_not_called()
+
+    def test_max_turns_image_gate_never_substitutes_another_backend(self):
+        (self.data / "image.png").touch()
+        cfg = HarnessConfig(primary_backend="claude:opus", max_turns=8, enable_recon=False,
+                            strict_vision_gate=False, vision_verified_backends=("claude", "codex"))
+        with patch.object(backends, "run_process") as launch:
+            out = run_task(TASK, self.work, config=cfg)
+        self.assertIn("not vision-verified", out["metadata"]["error"])
+        launch.assert_not_called()
+
+    def test_max_turns_cli_solver_and_required_file(self):
+        (self.data / "image.png").touch()
+        write(self.root / "vision.json", [{"backend": "claude:opus", "vision_verified": True}])
+        produce_answer_file = False
+
+        def launch(args, *, cwd, input_text, output_handles, **kw):
+            self.assertEqual(args[args.index("--max-turns") + 1], "8")
+            self.assertEqual(args[args.index("--tools") + 1].split(","), ["Bash", "Read", "Write", "Edit", "Glob", "Grep"])
+            for flag in ("--strict-mcp-config", "--disable-slash-commands"):
+                self.assertIn(flag, args)
+            self.assertIn(GUARD, input_text)
+            self.assertIn("8 turns", input_text)
+            self.assertNotIn("provisional", input_text)
+            if "report.csv" in input_text:
+                (cwd / "report.csv").write_text("x\n1\n")
+            if produce_answer_file:
+                write(cwd / "analysis_output.json", {"x": 1})
+            (cwd / "out-last.txt").write_text('{"x":"workspace note"}')
+            output_handles[0].write(json.dumps({"type": "result", "subtype": "success", "num_turns": 3,
+                                "usage": {"input_tokens": 3, "output_tokens": 7}, "total_cost_usd": 0.1,
+                                "result": '{"x":"warning"}'}).encode())
+            return 0, "", False
+
+        with patch.object(backends, "run_process", side_effect=launch) as proc:
+            cli.main(["run", "--prompt", TASK, "--data-dir", str(self.data), "--backend", "claude:opus",
+                      "--vision-report", str(self.root / "vision.json"), "--max-turns", "8",
+                      "--out", str(self.root / "out.json")])
+            out = json.loads((self.root / "out.json").read_text())
+            self.assertEqual(out["answer"], {"x": "warning"})
+            self.assertEqual(out["metadata"]["max_turns"], 8)
+            proc.assert_called_once()  # An advisory warning must not start a repair.
+            cfg = HarnessConfig(primary_backend="claude:opus", max_turns=8, benchmark_mode=True,
+                                vision_verified_backends=("claude:opus",))
+            task = "Write report.csv. " + TASK
+            out = run_task(task, self.work, config=cfg)
+            self.assertIn("analysis_output.json", proc.call_args.kwargs["input_text"])
+            self.assertIsNone(out["answer"])  # Final text alone cannot satisfy benchmark file mode.
+            produce_answer_file = True
+            out = run_task(task, self.work, config=cfg)
+            self.assertEqual(out["answer"], {"x": 1})
+            self.assertEqual(json.loads((self.agent / "analysis_output.json").read_text()), {"x": 1})
+
+    def test_max_turns_errors_discard_partial_file_and_keep_raw_usage(self):
+        for turns, subtype, extra in [(2, "error_max_turns", {}), (2, "success", {}),
+                                      (None, "success", {}), (True, "success", {}),
+                                      (1, "success", {"usage": {}}), (1, "success", {"total_cost_usd": None})]:
+            with self.subTest(turns=turns, subtype=subtype, extra=extra):
+                def launch(args, *, cwd, output_handles, **kw):
+                    write(cwd / "eval_answer.json", {"x": 1})
+                    output_handles[0].write(json.dumps({"type": "result", "subtype": subtype, "num_turns": turns,
+                                        "usage": {"input_tokens": 3, "output_tokens": 1},
+                                        "total_cost_usd": 0.1, **extra}).encode())
+                    return 0, "", False
+                with patch.object(backends, "run_process", side_effect=launch) as proc:
+                    out = run_task(TASK, self.work, config=HarnessConfig(max_turns=1))
+                self.assertIsNone(out["answer"])
+                self.assertFalse((self.agent / "eval_answer.json").exists())
+                proc.assert_called_once()
+                call, = out["metadata"]["calls"]
+                self.assertFalse(call["success"])
+                self.assertTrue(call["error"])
+                self.assertEqual(call["result_subtype"], subtype)
+                self.assertIs(call["turn_limit_exceeded"], turns > 1 if type(turns) is int else None)
+                if turns == 2:
+                    self.assertEqual((call["turns"], call["tokens"], call["cost_usd"]), (2, 4, 0.1))
+
+    def test_capped_capture_audits_and_exports_launcher_bytes(self):
+        message = {"type": "assistant", "message": {"model": "assistant-model", "content": []}}
+        stdout = json.dumps(message).encode() + b"\n" + json.dumps({"type": "result", "subtype": "success", "num_turns": 1,
+                             "usage": {"input_tokens": 2, "output_tokens": 3}, "total_cost_usd": 0,
+                             "modelUsage": {"billing-model": {}},
+                             "result": '{"x":4}'}).encode() + b"\r\n"
+        stderr = b'{"type":"tool_use","name":"Read","input":{"file_path":"data/values.csv"}}\r\n'
+        logs = self.root / "logs"
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout):
+                def args(backend, ws, *_, **kw):
+                    # Workspace artifacts are unrelated to the launcher's two streams.
+                    (ws / "out.json").mkdir()
+                    (ws / "out.log").symlink_to(self.source)
+                    return [sys.executable, "-c", f"import os; os.write(1, {stdout!r}); "
+                            f"os.write(2, {stderr!r}); raise SystemExit({124 if timeout else 0})"]
+
+                with patch.object(backends.ClaudeBackend, "_build_args", args):
+                    dest = logs / str(timeout)
+                    out = harness.TxBenchHarness(HarnessConfig(max_turns=1)).run(TASK, self.data, run_log_dir=dest)
+                call, = out["metadata"]["calls"]
+                self.assertEqual(out["metadata"]["calls"][0]["models_reported"], ["assistant-model", "billing-model"])
+                self.assertTrue(out["metadata"]["multi_model"])
+                self.assertEqual(out["answer"], None if timeout else {"x": 4})
+                self.assertTrue(call["audit_available"])
+                self.assertEqual(call["timed_out"], timeout)
+                self.assertEqual((call["turns"], call["tokens"]), (1, 5))
+                self.assertEqual((dest / "primary/out.json").read_bytes(), stdout)
+                self.assertEqual((dest / "primary/out.log").read_bytes(), stderr)
+                self.assertEqual(self.source.read_text(), "value\n42\n")
+
+    def test_capped_log_export_failure_keeps_receipt(self):
+        logs = self.root / "logs"
+        (logs / "primary/out.json").mkdir(parents=True)
+
+        def launch(args, *, output_handles, **kw):
+            output_handles[0].write(b'{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":0,'
+                                    b'"usage":{"input_tokens":2,"output_tokens":1},"result":"{}"}')
+            return 0, "", False
+
+        with patch.object(backends, "run_process", launch):
+            out = harness.TxBenchHarness(HarnessConfig(max_turns=1)).run(TASK, self.data, run_log_dir=logs)
+        self.assertIsNone(out["answer"])
+        call, = out["metadata"]["calls"]
+        self.assertFalse(call["success"])
+        self.assertTrue(call["error"])
+        self.assertEqual((call["turns"], call["tokens"], call["result_subtype"]), (1, 3, "success"))
+
     def test_callback_repair_publishes_only_canonical_answer(self):
         for benchmark in [False, True]:
             filename = "analysis_output.json" if benchmark else "eval_answer.json"
@@ -765,7 +899,8 @@ class LauncherTests(unittest.TestCase):
                                 "type": "result",
                                 "model": expected_model or "claude-default",
                                 "result": text,
-                                "usage": {"input_tokens": 3, "output_tokens": 1},
+                                "usage": {"input_tokens": 3, "output_tokens": 1, "cache_creation_input_tokens": 5,
+                                          "cache_read_input_tokens": 9, "cache_creation": {"ephemeral_5m_input_tokens": 5}},
                                 "total_cost_usd": 0.5,
                                 "num_turns": 2,
                             },
@@ -777,7 +912,7 @@ class LauncherTests(unittest.TestCase):
                             {
                                 "type": "turn.completed",
                                 "model": expected_model or "codex-default",
-                                "usage": {"input_tokens": 3, "output_tokens": 1, "model_calls": 2},
+                                "usage": {"input_tokens": 3, "output_tokens": 1, "model_calls": 2, "cached_input_tokens": 2},
                             },
                         )
                     else:
@@ -807,7 +942,9 @@ class LauncherTests(unittest.TestCase):
                     )
                 self.assertTrue(r.success)
                 self.assertEqual(r.answer, {"x": 3})
-                self.assertEqual((r.tokens, r.turns), (4, 2))
+                self.assertEqual((r.tokens, r.turns), (18 if expected_cmd == "claude" else 4, 2))
+                for flag in ("--max-turns", "--tools", "--strict-mcp-config", "--disable-slash-commands", "--safe-mode"):
+                    self.assertNotIn(flag, seen_args[0])
                 if expected_model:
                     self.assertIn(expected_model, seen_args[0])
                     self.assertEqual(r.model_seen, expected_model)

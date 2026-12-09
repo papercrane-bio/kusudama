@@ -65,6 +65,7 @@ class HarnessConfig:
     min_step_s: float = 30
     python_bin: str | None = None
     enable_field_verification: bool = False
+    max_turns: int | None = None
 
 
 def answers_equivalent(a, b):
@@ -242,6 +243,14 @@ class TxBenchHarness:
         start = time.monotonic()
         data_dir = Path(data_dir)
         cfg = self.config
+        capped = cfg.max_turns is not None
+        backends = self.backends.copy()
+        if capped:
+            if cfg.mode != "single" or cfg.enable_critic:
+                raise ValueError("max_turns requires single mode without a critic")
+            if cfg.primary_backend.partition(":")[0] != "claude" or cfg.primary_backend in backends:
+                raise ValueError("max_turns requires the native Claude backend")
+            backends[cfg.primary_backend] = make_backend(cfg.primary_backend, max_turns=cfg.max_turns)
         limit = start + cfg.total_timeout_s - cfg.contract_reserve_s
         if run_log_dir is not None and (
             run_log_dir.resolve().is_relative_to(data_dir.resolve())
@@ -273,8 +282,9 @@ class TxBenchHarness:
         }
         if cfg.enable_field_verification:
             meta.update(enable_field_verification=True, field_replay_status="not_replayed")
+        if capped:
+            meta["max_turns"] = cfg.max_turns
         final = None
-        backends = self.backends.copy()
         lock = threading.Lock()
 
         eval_id = eval_id_for_leak_check or ""
@@ -320,6 +330,8 @@ class TxBenchHarness:
                 **shared,
                 enable_checklists=cfg.enable_checklists,
                 enable_toolkit=cfg.enable_toolkit,
+                max_turns=cfg.max_turns,
+                benchmark_mode=cfg.benchmark_mode,
             )
 
             primary_solver = solver + "\n\n" + FIELD_VERIFICATION if cfg.enable_field_verification else solver
@@ -355,7 +367,16 @@ class TxBenchHarness:
                     if name not in backends:
                         backends[name] = make_backend(name)
                     backend = backends[name]
+                log_fd = None
                 try:
+                    if capped and run_log_dir is not None:
+                        # Pin the export directory before launching; never follow a replaced path.
+                        target = run_log_dir / role
+                        if run_log_dir.is_symlink() or target.resolve().is_relative_to(ws):
+                            raise ValueError("invalid capture directory")
+                        target.mkdir(parents=True, exist_ok=True)
+                        log_fd = os.open(target, os.O_DIRECTORY | os.O_NOFOLLOW)
+                        stack.callback(os.close, log_fd)
                     if isinstance(backend, _CLIBackend):
                         res = backend.run(
                             prompt,
@@ -371,20 +392,30 @@ class TxBenchHarness:
                         )
                 except Exception as exc:  # noqa: BLE001 - Keep a prior answer if a model hook fails.
                     res = BackendResult(name, error=str(exc))
+                if capped and cfg.benchmark_mode and res.success and read_object(ws / filename) is None:
+                    res.success, res.error = False, f"missing or invalid {filename}"
                 if time.monotonic() > end:
                     res.timed_out = True
                 try:
                     audit = res.audit
                     logs = []
-                    for path in res.log_paths.values():
-                        p = Path(path)
-                        if p.resolve().is_relative_to(ws) and p.is_file() and not p.is_symlink():
-                            if p.suffix in (".json", ".log"):
-                                logs.append(read_text(p))
-                            if run_log_dir:
-                                target = run_log_dir / role
-                                target.mkdir(parents=True, exist_ok=True)
-                                shutil.copyfile(p, target / p.name)
+                    if capped:
+                        for name, raw in res.captured_logs.items():
+                            logs.append(raw.decode(errors="replace"))
+                            if log_fd is not None:
+                                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=log_fd)
+                                with os.fdopen(fd, "wb") as output:
+                                    output.write(raw)
+                    else:
+                        for path in res.log_paths.values():
+                            p = Path(path)
+                            if p.resolve().is_relative_to(ws) and p.is_file() and not p.is_symlink():
+                                if p.suffix in (".json", ".log"):
+                                    logs.append(read_text(p))
+                                if run_log_dir:
+                                    target = run_log_dir / role
+                                    target.mkdir(parents=True, exist_ok=True)
+                                    shutil.copyfile(p, target / p.name)
                     observed = audit_event_log(
                         "\n".join([res.raw_text, *logs]),
                         staged_ws=ws,
@@ -403,12 +434,16 @@ class TxBenchHarness:
                         "audit_available", False
                     )
                 except (OSError, TypeError, ValueError, RuntimeError) as exc:
+                    if capped:
+                        res.success, res.error = False, res.error or f"incomplete post-call audit: {exc}"
                     with lock:
                         meta.update(tainted=True, data_integrity_ok=False)
                         meta["taint_reasons"].append(f"incomplete post-call audit: {type(exc).__name__}")
                     res.audit = {"clean": False, "integrity_ok": False, "audit_available": False}
                 res.answer = finite_object(res.answer)
-                if res.answer is None:
+                if capped and not res.audit["clean"]:
+                    res.answer = None
+                elif res.answer is None:
                     res.answer = read_object(ws / filename)
                 with lock:
                     meta["any_call_timed_out"] |= res.timed_out
@@ -417,6 +452,11 @@ class TxBenchHarness:
                             role=role,
                             audit_available=res.audit["audit_available"],
                             clean=res.audit["clean"],
+                            **({
+                                "result_subtype": res.result_subtype,
+                                "models_reported": res.models_reported,
+                                "turn_limit_exceeded": res.turns > cfg.max_turns if res.turns is not None else None,
+                            } if capped else {}),
                             **{
                                 k: getattr(res, k)
                                 for k in (
@@ -449,7 +489,7 @@ class TxBenchHarness:
                 verified = cfg.vision_verified_backends
                 if any(n not in verified for n in names):
                     meta["vision_gate_warning"] = "unverified backend requested for image-bearing task"
-                if cfg.strict_vision_gate or cfg.mode == "panel":
+                if capped or cfg.strict_vision_gate or cfg.mode == "panel":
                     names = [n for n in names if n in verified]
             seen_families = set()
             deduped = []
@@ -544,7 +584,7 @@ class TxBenchHarness:
                         ) and replay_verified(ws, final, proposed):
                             final, winner_res, meta["resolution"] = proposed, decision, chosen
                 warnings = validate_answer(final, contract)
-                if cfg.enable_contract_repair and warnings and time.monotonic() + cfg.min_step_s < limit:
+                if not capped and cfg.enable_contract_repair and warnings and time.monotonic() + cfg.min_step_s < limit:
                     prompt = build_repair_prompt(task_prompt, final, warnings, **shared)
                     repair = call("repair", primary, prompt, stage())
                     revised = repair.answer
@@ -619,7 +659,8 @@ class TxBenchHarness:
                 write_canonical_answer(answer_dir, final, benchmark_mode=cfg.benchmark_mode)
         costs = [c["cost_usd"] for c in meta["calls"]]
         meta.update(
-            multi_model=len({family(c["backend_name"]) for c in meta["calls"] if c.get("backend_name")}) > 1,
+            multi_model=(len({family(c["backend_name"]) for c in meta["calls"] if c.get("backend_name")}) > 1
+                         or any(len(c.get("models_reported", ())) > 1 for c in meta["calls"])),
             final_answer=final,
             revised=(
                 not _identical(meta["draft_answer"], final) if cfg.enable_field_verification
