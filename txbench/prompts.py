@@ -24,6 +24,22 @@ longitudinal_subject_summary, crop_montage_grid, brightfield_component_distribut
 Inspect signatures first. Supply explicit parameters and units; no helper is required."""
 
 
+FIELD_VERIFICATION = (
+    "Before submitting, choose the answer field most sensitive to an analytical choice. "
+    "Identify the independent unit, denominator or reference group that the task calls for. "
+    "Recompute the field from the original inputs by a second route that could disagree with the first. "
+    "For example, compare a grouped result with an explicit count of distinct contributing records. "
+    "If the results disagree, resolve the difference from the data before writing the answer. "
+    "Keep any working notes outside the submitted answer. Skip checks that do not apply to the task."
+)
+
+_OVERRIDE_OUTPUT = (
+    "Preserve all original fields. For an override, recompute every top-level field you change or add "
+    "from the original inputs. Have verify_override.py print just one finite JSON object mapping exactly "
+    "those fields to their recomputed values, with unique keys and no other output (64 KiB maximum)."
+)
+
+
 def _context(task, python):
     return (
         f"{GUARD}\nUse {python} -B for scientific Python (write scripts with file tools and run single "
@@ -67,6 +83,7 @@ def build_critic_prompt(
     answer_filename,
     python_bin,
     enable_checklists=False,
+    enable_field_verification=False,
 ):
     checks = (
         " (checking README/metadata, sign and alteration-role concordance, borderline entities, and any images)"
@@ -81,7 +98,7 @@ def build_critic_prompt(
         "subprocesses or data writes. If inconclusive, keep the draft. "
         'Write critic_verdict.json: {"action":"keep" or "override", "disputed_fields":[...], '
         '"answer":{...}, "rationale":"..."}.'
-    )
+    ) + ("\n\n" + _OVERRIDE_OUTPUT if enable_field_verification else "")
 
 
 def build_adjudicator_prompt(
@@ -93,6 +110,7 @@ def build_adjudicator_prompt(
     answer_filename,
     python_bin,
     enable_checklists=False,
+    enable_field_verification=False,
 ):
     checks = (
         " (checking README/metadata, sign/alteration concordance, timepoints/perturbation controls, and visual inspection of any images)"
@@ -108,4 +126,4 @@ def build_adjudicator_prompt(
         'data writes. Write adjudication_verdict.json: {"chosen":"candidate_1" or "candidate_2" or '
         '"synthesized", "answer":{...}, "decisive_evidence":"...", "conclusive":true or false}. '
         "If inconclusive, Candidate 1 stands."
-    )
+    ) + ("\n\n" + _OVERRIDE_OUTPUT if enable_field_verification else "")

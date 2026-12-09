@@ -16,7 +16,7 @@ from txbench import HarnessConfig, backends, cli, harness, run_task
 from txbench.backends import BackendResult, CallableBackend, audit_event_log
 from txbench.contract import TaskContract
 from txbench.graders import GraderResult
-from txbench.prompts import GUARD
+from txbench.prompts import FIELD_VERIFICATION, GUARD
 
 TASK = 'Measure x. <EVAL_ANSWER>{"x": <integer>}</EVAL_ANSWER>'
 
@@ -301,6 +301,101 @@ class HarnessTests(unittest.TestCase):
                     self.assertIsNone(out["answer"])
                 else:
                     self.assertEqual(out["answer"], {"x": 2 if accepted else 1}, out)
+
+    def test_field_verification_only_appends_to_primary_solver_prompt(self):
+        prompts = []
+        for enabled in (False, True):
+            cfg = HarnessConfig(mode="panel", enable_field_verification=enabled)
+            solvers = {name: Mock() for name in (cfg.primary_backend, cfg.secondary_backend)}
+            for name, solver in solvers.items():
+                solver.run.return_value = BackendResult(name, True, {"x": 1})
+            result = harness.TxBenchHarness(cfg, backends=solvers).run(TASK, self.data)
+            self.assertEqual(result["metadata"].get("enable_field_verification", False), enabled)
+            prompts.append([solver.run.call_args.args[0] for solver in solvers.values()])
+        primary, secondary = prompts[0]
+        self.assertEqual(primary, secondary)
+        self.assertNotIn(FIELD_VERIFICATION, primary)
+        self.assertEqual(prompts[1], [primary + "\n\n" + FIELD_VERIFICATION, secondary])
+
+    def test_field_verification_requires_scoped_replay_for_each_override(self):
+        draft = {"x": 1, "other": [1.0, False]}
+        new = {**draft, "x": 2, "ratio": 1.5}
+        for role in ("critic", "candidate_2", "synthesized"):
+            for proposed, stdout, status in (
+                (new, '{"x":2,"ratio":1.50001}', "values_match"),
+                (new, '{"x":3,"ratio":1.5}', "value_mismatch"),
+                (new, '{"x":2}', "field_set_mismatch"),
+                (new, json.dumps(new), "field_set_mismatch"),
+                ({"x": 2}, '{"x":2}', "field_removed" if role == "candidate_2" else "not_replayed"),
+                (draft, '{}', "not_replayed" if role == "candidate_2" else "no_changes"),
+                ({**new, "other": [1.00001, False]}, '{"x":2,"ratio":1.5}', "field_set_mismatch"),
+                ({**draft, "other": [1.0, 0]}, '{"other":[1.0,false]}', "value_mismatch"),
+                ({**draft, "other": [1.0, 0]}, '{"other":[1.0,0]}', "values_match"),
+            ):
+                def decide(prompt, ws, *args):
+                    self.assertIn("unique keys", prompt)
+                    self.assertNotIn(FIELD_VERIFICATION, prompt)
+                    verdict = {"answer": proposed, "disputed_fields": ["unused"]}
+                    if role == "critic":
+                        write(ws / "critic_verdict.json", {**verdict, "action": "override"})
+                    else:
+                        write(ws / "adjudication_verdict.json", {**verdict, "conclusive": True, "chosen": role})
+                    return {}
+
+                if role == "critic":
+                    options = {"enable_critic": True, "second": CallableBackend(decide)}
+                else:
+                    secondary = proposed if role == "candidate_2" else {"x": 3}
+                    options = {"mode": "panel", "second": constant(secondary), "judge": CallableBackend(decide)}
+                with self.subTest(role=role, proposed=proposed, stdout=stdout), patch.object(
+                    harness, "_verify", return_value=(True, stdout)
+                ):
+                    out = self.solve(lambda *_: draft, enable_field_verification=True, **options)
+                    matched = status == "values_match"
+                    self.assertEqual(out["metadata"]["field_replay_status"], status)
+                    self.assertEqual(out["metadata"]["revised"], matched)
+                    self.assertEqual(json.dumps(out["answer"]), json.dumps(proposed if matched else draft))
+
+    def test_field_replay_rejects_invalid_documents(self):
+        proposed = {"x": {"y": 2}}
+        for raw in ('42', 'null', '[]', '{"x":NaN}', '{"x":Infinity}', '{"x":-Infinity}',
+                    '{"x":1e999}', '{"x":1,"x":{"y":2}}', '{"x":{"y":1,"y":2}}',
+                    '{"x":{"y":2}} {}', '{"x":{"y":2}}\nnotes', '\u00a0{"x":{"y":2}}'):
+            with self.subTest(raw=raw):
+                self.assertEqual(harness._field_replay_status({"x": 1}, proposed, raw), "invalid_object")
+
+    def test_field_replay_reads_full_stdout_before_preview(self):
+        proposed = {"x": 2, "label": "é" * 1800}
+        document = json.dumps(proposed, ensure_ascii=False).encode()
+        limit = 64 * 1024
+        for raw, status in (
+            (document.ljust(limit), "values_match"),
+            (document.ljust(limit + 1), "replay_failed"),
+            (document + b"!", "invalid_object"),
+            (b'{"x":2,"label":"\xff"}', "replay_failed"),
+        ):
+            def critic(prompt, ws, *args):
+                write(ws / "critic_verdict.json", {"action": "override", "answer": proposed})
+                (ws / "verify_override.py").touch()
+                return {}
+
+            # Simulate only the child process. Exercise the real byte limit, decoder, and replay gate
+            # even on hosts that cannot start a nested sandbox.
+            def emit(*args, stdout, **kwargs):
+                stdout.write(raw)
+                return Mock(pid=1234, returncode=0)
+
+            with self.subTest(status=status), patch.object(backends.subprocess, "Popen", emit):
+                out = self.solve(
+                    lambda *_: {"x": 1}, second=CallableBackend(critic),
+                    enable_critic=True, enable_field_verification=True, python_bin=sys.executable,
+                )
+                self.assertEqual(out["metadata"]["field_replay_status"], status)
+                self.assertEqual(out["answer"], proposed if status == "values_match" else {"x": 1})
+                preview = out["metadata"]["verification_output"]
+                self.assertLessEqual(len(preview), 2000)
+                if status == "values_match":
+                    self.assertEqual(preview, raw.decode().strip()[:2000])
 
     @patch("txbench.harness.shutil.which", return_value=None)
     def test_panel_agreement_single_valid_and_executable_disagreement(self, _):
@@ -881,6 +976,11 @@ class LauncherTests(unittest.TestCase):
 
 
 class CLITests(unittest.TestCase):
+    def test_verified_arm_adds_only_field_verification(self):
+        arms = cli._arm_specs(["verified:one", "full:one"])
+        self.assertFalse(HarnessConfig().enable_field_verification)
+        self.assertEqual(arms["verified:one"], {**arms["full:one"], "enable_field_verification": True})
+
     def test_help_without_site_packages(self):
         p = subprocess.run(
             [sys.executable, "-B", "-S", "-m", "txbench", "--help"],
@@ -947,6 +1047,7 @@ class CLITests(unittest.TestCase):
             self.assertEqual(row["score"], 1.0)
             out = json.loads((root / "out/runs" / row["run_id"] / "result.json").read_text())
             self.assertEqual(out["metadata"]["resolution"], "single_valid")
+            self.assertNotIn("enable_field_verification", out["config"])
 
     def test_exact_sign_test_and_single_task_interval(self):
         rows = [

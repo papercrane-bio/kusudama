@@ -402,6 +402,7 @@ def run_process(
     env,
     timeout,
     stdout_only=False,
+    complete_stdout_limit: int | None = None,
     input_text: str | None = None,
     stdout_path: Path | None = None,
     stderr_path: Path | None = None,
@@ -473,7 +474,15 @@ def run_process(
             captured = read_text(stderr_path)[-64 * 1024 :] if stderr_path is not None else ""
         else:
             default_out.seek(0)
-            captured = default_out.read(64 * 1024).decode(errors="replace")
+            if complete_stdout_limit is None:
+                captured = default_out.read(64 * 1024).decode(errors="replace")
+            else:
+                # Evidence must be a whole UTF-8 document, never a repaired or truncated prefix.
+                raw = default_out.read(complete_stdout_limit + 1)
+                try:
+                    captured = raw.decode("utf-8") if len(raw) <= complete_stdout_limit else ""
+                except UnicodeDecodeError:
+                    captured = ""
         return proc.returncode, captured, timed_out
 
 

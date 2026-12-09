@@ -55,6 +55,7 @@ def _arm_specs(tokens):
         "toolkit": {"enable_toolkit": True},
         "checklists": {"enable_checklists": True},
         "full": {"enable_toolkit": True, "enable_checklists": True},
+        "verified": {"enable_toolkit": True, "enable_checklists": True, "enable_field_verification": True},
         "critic": {"enable_toolkit": True, "enable_checklists": True, "enable_critic": True},
         "panel": {"enable_toolkit": True, "enable_checklists": True, "mode": "panel"},
     }
@@ -165,6 +166,9 @@ def ablate(manifest, arms, out_dir, *, timeout, repeats, vision=None, python_bin
     for arm, cfg in configs.items():
         if vision is not None:
             cfg.vision_verified_backends = vision
+        saved_config = asdict(cfg)
+        if not cfg.enable_field_verification:
+            del saved_config["enable_field_verification"]  # Preserve legacy arm configurations.
         for task_id, (spec, data) in task_inputs.items():
             for i in range(repeats):
                 run_id = uuid.uuid4().hex
@@ -195,7 +199,7 @@ def ablate(manifest, arms, out_dir, *, timeout, repeats, vision=None, python_bin
                 row["backends_used"] = sorted({c["backend_name"] for c in calls})
                 row["audit_incomplete"] = any(not c["audit_available"] for c in calls)
                 records.append(row)
-                _write(dest / "result.json", {**row, **result, "config": asdict(cfg), "grade": asdict(grade)})
+                _write(dest / "result.json", {**row, **result, "config": saved_config, "grade": asdict(grade)})
     stats = _summaries(records, arms)
     report = {"baseline": next(iter(arms)), "arms": stats, "runs": records}
     _write(out_dir / "ablation_report.json", report)
@@ -235,7 +239,7 @@ def main(argv=None):
     run.add_argument("--secondary-backend", default=HarnessConfig.secondary_backend)
     run.add_argument("--adjudicator-backend", default=HarnessConfig.adjudicator_backend)
     run.add_argument("--no-strict-vision-gate", action="store_true")
-    for flag in ("toolkit", "checklists", "critic"):
+    for flag in ("toolkit", "checklists", "critic", "field-verification"):
         run.add_argument("--" + flag, action="store_true")
     probe = sub.add_parser("verify-vision", help="test native image reading")
     probe.add_argument("--backends", nargs="+", default=["claude", "codex"])
@@ -362,6 +366,7 @@ def main(argv=None):
                 enable_toolkit=args.toolkit,
                 enable_checklists=args.checklists,
                 enable_critic=args.critic,
+                enable_field_verification=args.field_verification,
                 strict_vision_gate=not args.no_strict_vision_gate,
                 total_timeout_s=args.timeout,
                 contract_reserve_s=min(HarnessConfig.contract_reserve_s, args.timeout // 10),

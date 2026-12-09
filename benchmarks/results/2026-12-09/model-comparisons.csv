@@ -1,0 +1,6 @@
+dataset,model,cases,minimal_passes,minimal_usd,base_passes,base_usd,candidate_passes,candidate_usd,base_wins,base_losses,candidate_wins,candidate_losses
+proteomics-public,gpt-6.2-astra,3,0,1.000044,0,0.903107,0,1.023307,0,0,0,0
+transfer,gpt-6.2-astra,8,8,1.180768,8,1.259670,8,1.354282,0,0,0,0
+transfer,gpt-6.2-sol,8,8,0.266626,8,0.469453,8,0.422630,0,0,0,0
+txbench-public,gpt-6.2-astra,4,4,0.967479,4,0.972548,4,0.987254,0,0,0,0
+txbench-public,gpt-6.2-sol,4,4,0.525677,3,0.437546,3,0.488181,0,1,0,0

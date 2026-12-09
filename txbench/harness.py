@@ -37,6 +37,7 @@ from .contract import (
     write_canonical_answer,
 )
 from .prompts import (
+    FIELD_VERIFICATION,
     build_adjudicator_prompt,
     build_critic_prompt,
     build_repair_prompt,
@@ -63,6 +64,7 @@ class HarnessConfig:
     strict_vision_gate: bool = True
     min_step_s: float = 30
     python_bin: str | None = None
+    enable_field_verification: bool = False
 
 
 def answers_equivalent(a, b):
@@ -77,7 +79,37 @@ def answers_equivalent(a, b):
     return type(a) is type(b) and a == b
 
 
-def _verify(ws, python, deadline):
+def _identical(a, b):
+    # Python equality conflates false and 0, including inside containers. Compare JSON values
+    # exactly when finding edits; tolerance applies only when matching replayed evidence.
+    return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(b, sort_keys=True, allow_nan=False)
+
+
+def _field_replay_status(original, proposed, stdout):
+    if not original.keys() <= proposed.keys():
+        return "field_removed"
+    changed = {k: v for k, v in proposed.items() if k not in original or not _identical(original[k], v)}
+    if not changed:
+        return "no_changes"
+
+    def unique_keys(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return obj
+
+    try:
+        evidence = finite_object(json.loads(stdout, object_pairs_hook=unique_keys))
+        if evidence is None:
+            return "invalid_object"
+        if evidence.keys() != changed.keys():
+            return "field_set_mismatch"
+        return "values_match" if answers_equivalent(changed, evidence) else "value_mismatch"
+    except (ValueError, RecursionError):
+        return "invalid_object"
+
+
+def _verify(ws, python, deadline, *, field_verification=False):
     script = ws / "verify_override.py"
     if not script.is_file() or script.is_symlink() or time.monotonic() >= deadline:
         return False, ""
@@ -160,9 +192,10 @@ def _verify(ws, python, deadline):
         )
         argv = [sandbox, "-p", profile, *argv]
     rc, stdout, timeout = run_process(
-        argv, cwd=ws, env=env, timeout=min(60, deadline - time.monotonic()), stdout_only=True
+        argv, cwd=ws, env=env, timeout=min(60, deadline - time.monotonic()), stdout_only=True,
+        complete_stdout_limit=64 * 1024 if field_verification else None,
     )
-    return rc == 0 and not timeout and bool(stdout.strip()), stdout.strip()[:2000]
+    return rc == 0 and not timeout and bool(stdout.strip()), stdout
 
 
 def _notes(result):
@@ -238,6 +271,8 @@ class TxBenchHarness:
             "error": None,
             "calls": [],
         }
+        if cfg.enable_field_verification:
+            meta.update(enable_field_verification=True, field_replay_status="not_replayed")
         final = None
         backends = self.backends.copy()
         lock = threading.Lock()
@@ -287,14 +322,22 @@ class TxBenchHarness:
                 enable_toolkit=cfg.enable_toolkit,
             )
 
-            def replay_verified(ws):
+            primary_solver = solver + "\n\n" + FIELD_VERIFICATION if cfg.enable_field_verification else solver
+
+            def replay_verified(ws, original, proposed):
                 before = hash_directory(ws / "data")
                 meta["verification_sandbox"] = (
                     "sandbox-exec" if shutil.which("sandbox-exec") else "clean_env_hash_check"
                 )
-                ok, meta["verification_output"] = _verify(ws, python, limit)
+                ok, stdout = _verify(ws, python, limit, field_verification=cfg.enable_field_verification)
+                meta["verification_output"] = stdout.strip()[:2000]
                 meta["data_integrity_ok"] &= data_intact(ws / "data", before)
-                return ok and meta["data_integrity_ok"]
+                ok = ok and meta["data_integrity_ok"]
+                if cfg.enable_field_verification:
+                    status = _field_replay_status(original, proposed, stdout) if ok else "replay_failed"
+                    meta["field_replay_status"] = status
+                    return status == "values_match"
+                return ok
 
             def call(role, name, prompt, ws, end=limit):
                 if leak(str(ws), path=True) or leak(prompt):
@@ -442,12 +485,12 @@ class TxBenchHarness:
                     slice_end = min(limit, time.monotonic() + max(0, limit - time.monotonic()) * 0.65)
                     second_ws = stage()
                     with ThreadPoolExecutor(max_workers=2) as pool:
-                        f1 = pool.submit(call, "primary", primary, solver, first, slice_end)
+                        f1 = pool.submit(call, "primary", primary, primary_solver, first, slice_end)
                         f2 = pool.submit(call, "secondary", names[1], solver, second_ws, slice_end)
                         r1 = f1.result()
                         r2 = f2.result()
                 else:
-                    r1 = call("primary", primary, solver, first, limit)
+                    r1 = call("primary", primary, primary_solver, first, limit)
                     r2 = None
                 final = meta["draft_answer"] = r1.answer
                 winner_res = r1
@@ -473,6 +516,7 @@ class TxBenchHarness:
                             {"answer": r2.answer, "notes": _notes(r2)},
                             **shared,
                             enable_checklists=cfg.enable_checklists,
+                            enable_field_verification=cfg.enable_field_verification,
                         )
                         judge = cfg.adjudicator_backend
                         if (images and judge not in cfg.vision_verified_backends) or family(judge) == family(
@@ -497,7 +541,7 @@ class TxBenchHarness:
                                 or chosen == "candidate_2"
                                 and answers_equivalent(proposed, r2.answer)
                             )
-                        ) and replay_verified(ws):
+                        ) and replay_verified(ws, final, proposed):
                             final, winner_res, meta["resolution"] = proposed, decision, chosen
                 warnings = validate_answer(final, contract)
                 if cfg.enable_contract_repair and warnings and time.monotonic() + cfg.min_step_s < limit:
@@ -544,6 +588,7 @@ class TxBenchHarness:
                         _notes(r1),
                         **shared,
                         enable_checklists=cfg.enable_checklists,
+                        enable_field_verification=cfg.enable_field_verification,
                     )
                     decision = call("critic", critic, prompt, ws)
                     verdict = read_object(ws / "critic_verdict.json") or {}
@@ -556,7 +601,7 @@ class TxBenchHarness:
                         and proposed is not None
                         and proposed.keys() >= final.keys()
                         and len(validate_answer(proposed, contract)) <= len(validate_answer(final, contract))
-                    ) and replay_verified(ws):
+                    ) and replay_verified(ws, final, proposed):
                         final, winner_res, meta["resolution"] = proposed, decision, "critic_override"
                 meta["timed_out"] = bool(
                     winner_res.timed_out or (final is None and meta["any_call_timed_out"])
@@ -576,7 +621,10 @@ class TxBenchHarness:
         meta.update(
             multi_model=len({family(c["backend_name"]) for c in meta["calls"] if c.get("backend_name")}) > 1,
             final_answer=final,
-            revised=meta["draft_answer"] != final,
+            revised=(
+                not _identical(meta["draft_answer"], final) if cfg.enable_field_verification
+                else meta["draft_answer"] != final
+            ),
             contract_violations=validate_answer(final, contract),
             duration_s=time.monotonic() - start,
             cost_usd=sum(costs) if all(c is not None for c in costs) else None,

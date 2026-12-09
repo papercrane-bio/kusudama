@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .contract import parse_task_contract
-from .prompts import ADVISORY_CHECKLIST, TOOLKIT_GUIDE
+from .prompts import ADVISORY_CHECKLIST, FIELD_VERIFICATION, TOOLKIT_GUIDE
 
 REMOTE_TXBENCH_DIR = "/opt/txbench"
 
@@ -456,6 +456,7 @@ def build_harbor_instruction(
     recon_report: dict[str, Any] | None = None,
     toolkit_dir: str | None = None,
     enable_checklists: bool = False,
+    enable_field_verification: bool = False,
 ) -> str:
     """Append bounded txbench recon, contract, toolkit, and checklist context to a Harbor instruction."""
     additions: list[str] = []
@@ -479,9 +480,11 @@ def build_harbor_instruction(
         )
     if enable_checklists:
         additions.append(ADVISORY_CHECKLIST)
-    if not additions:
-        return instruction
-    return instruction.rstrip() + "\n\n---\n" + "\n\n".join(additions) + "\n"
+    if additions:
+        instruction = instruction.rstrip() + "\n\n---\n" + "\n\n".join(additions) + "\n"
+    if enable_field_verification:
+        return instruction.rstrip("\n") + "\n\n" + FIELD_VERIFICATION
+    return instruction
 
 
 def _recon_command(recon_dir: str = "auto", remote_dir: str = REMOTE_TXBENCH_DIR) -> str:
@@ -585,6 +588,10 @@ if HAS_HARBOR:
             default=False,
             description="Append the advisory analysis checklist to the instruction.",
         )
+        enable_field_verification: bool = Field(
+            default=False,
+            description="Ask the primary solver to recompute a sensitive answer field by a second route.",
+        )
         enable_post_audit: bool = Field(
             default=False,
             description="Run a resumed post-run artifact and prompt-requirement verification pass sharing the trial timeout.",
@@ -611,6 +618,10 @@ if HAS_HARBOR:
             default=False,
             description="Append the advisory analysis checklist to the instruction.",
         )
+        enable_field_verification: bool = Field(
+            default=False,
+            description="Ask the primary solver to recompute a sensitive answer field by a second route.",
+        )
         enable_post_audit: bool = Field(
             default=False,
             description="Run a resumed post-run artifact and prompt-requirement verification pass sharing the trial timeout.",
@@ -634,6 +645,8 @@ if HAS_HARBOR:
         def acp_command(self, *args: Any, **kwargs: Any) -> Any:
             if self._opt("enable_post_audit", False):
                 raise ValueError("enable_post_audit is not supported for ACP bridged targets")
+            if self._opt("enable_field_verification", False):
+                raise ValueError("enable_field_verification requires a non-ACP Harbor target")
             return super().acp_command(*args, **kwargs)  # type: ignore[misc]
 
         async def _stage_txbench_assets(self, environment: BaseEnvironment) -> None:
@@ -765,6 +778,7 @@ if HAS_HARBOR:
                 recon_report=recon_report,
                 toolkit_dir=toolkit_dir,
                 enable_checklists=bool(self._opt("enable_checklists", False)),
+                enable_field_verification=bool(self._opt("enable_field_verification", False)),
             )
             await super().run(augmented, environment, context)  # type: ignore[misc]
             if not self._opt("enable_post_audit", False):

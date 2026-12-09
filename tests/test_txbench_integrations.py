@@ -401,6 +401,7 @@ class PluginAndCliTests(unittest.TestCase):
                         "--backend",
                         "fake",
                         "--no-strict-vision-gate",
+                        "--field-verification",
                         "--timeout",
                         "60",
                         "--out",
@@ -408,7 +409,9 @@ class PluginAndCliTests(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(out_file.read_text(encoding="utf-8"))["answer"], {"hit": "CMP_A", "count": 1})
+            report = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(report["answer"], {"hit": "CMP_A", "count": 1})
+            self.assertTrue(report["metadata"]["enable_field_verification"])
 
             for bad_argv in (
                 ["run", "--prompt", "   ", "--data-dir", str(data_dir), "--timeout", "60"],
@@ -812,6 +815,11 @@ class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
         base = "Analyze /app/data/assay.csv and write /app/answer.txt."
         self.assertEqual(harbor_agent.build_harbor_instruction(base), base)
 
+        self.assertEqual(
+            harbor_agent.build_harbor_instruction(base, enable_field_verification=True),
+            base + "\n\n" + harbor_agent.FIELD_VERIFICATION,
+        )
+
         enriched = harbor_agent.build_harbor_instruction(
             PROMPT,
             recon_report={"total_files": 2, "image_count": 0},
@@ -1076,6 +1084,14 @@ class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("Advisory checks", seen_instructions[0])
 
     @unittest.skipUnless(harbor_agent.HAS_HARBOR, "harbor not installed")
+    def test_acp_rejects_field_verification(self):
+        for cls in (harbor_agent.TxBenchClaudeAgent, harbor_agent.TxBenchCodexAgent):
+            with self.subTest(agent=cls.name()), tempfile.TemporaryDirectory() as tmp:
+                agent = cls(logs_dir=Path(tmp), enable_field_verification=True)
+                with self.assertRaisesRegex(ValueError, "enable_field_verification"):
+                    agent.acp_command()
+
+    @unittest.skipUnless(harbor_agent.HAS_HARBOR, "harbor not installed")
     async def test_harbor_post_audit_resumes_skips_and_cleans_secrets(self):
         from types import SimpleNamespace
         from harbor.agents.installed.claude_code import ClaudeCode
@@ -1092,6 +1108,7 @@ class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
                     model_name="anthropic/claude-sonnet-4-6" if base_cls is ClaudeCode else "openai/o3",
                     enable_recon=True,
                     enable_post_audit=True,
+                    enable_field_verification=True,
                     audit_required_files="/app/extra.csv,/app/answer.txt",
                     recon_dir="/app/data",
                 )
@@ -1158,6 +1175,8 @@ class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     await agent.run(task_prompt, SimpleNamespace(), SimpleNamespace())
                     self.assertEqual(len(run_calls), 2)
+                    self.assertTrue(run_calls[0][0].endswith("\n\n" + harbor_agent.FIELD_VERIFICATION))
+                    self.assertNotIn(harbor_agent.FIELD_VERIFICATION, run_calls[1][0])
                     self.assertTrue(run_calls[1][1])
                     self.assertFalse(run_calls[1][2])
                     self.assertIn("Missing or empty required output files: /app/extra.csv", run_calls[1][0])

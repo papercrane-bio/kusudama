@@ -108,6 +108,8 @@ txbench run \
 txbench run --prompt-file prompt.txt --data-dir /path/to/data --backend claude --out run.json
 ```
 
+`txbench run --field-verification` asks the primary solver to recompute one sensitive field by a second route. In native critic or panel mode, a revision must retain every original field. Its replay script must print one finite JSON object (at most 64 KiB) whose keys and values match the changed fields. A match confirms that the script reproduced the submitted value. The `verified` ablation preset adds only this option to `full`. On non-ACP Harbor targets, `--ak enable_field_verification=true` adds the primary prompt instruction. The ACP bridge rejects this option because it sends its own prompt.
+
 Run paired ablations (`baseline`, `toolkit`, `checklists`, `full`, `panel`) with Student-t 95% confidence intervals and exact two-sided binomial sign tests:
 
 ```bash
@@ -164,6 +166,8 @@ Materialize Holdout v1 to a temporary folder and inspect it in the terminal work
 python -c "from pathlib import Path; from benchmarks.txbench_holdout.suite import materialize_suite; materialize_suite(Path('/tmp/txbench-holdout-v1'))"
 txbench tui --manifest /tmp/txbench-holdout-v1/manifest.json
 ```
+
+The [December 2026 development results](benchmarks/results/2026-12-09/README.md) compare three wrapper configurations on public examples and quantitative tasks.
 
 ## Repository
 
