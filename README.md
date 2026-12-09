@@ -136,6 +136,8 @@ harbor run -d terminal-bench-science/terminal-bench-science@v0.1 \
   --ak enable_toolkit=true --ak enable_checklists=true
 ```
 
+Optional Harbor flags (off by default): `--ak enable_post_audit=true` runs a second resumed verification pass sharing the trial timeout to check deliverables and prompt requirements (unsupported on ACP-bridged targets), and `--ak audit_required_files="/app/trace.md,/app/answer.txt"` names explicit deliverables.
+
 ## Interfaces
 
 | Surface | Entry point | Scope |
@@ -145,7 +147,7 @@ harbor run -d terminal-bench-science/terminal-bench-science@v0.1 \
 | Read-only MCP server | `txbench mcp --allow-root <dir>` | Zero-dependency stdio JSON-RPC 2.0 server exposing five read-only inspection, contract, grading, and toolkit tools plus read-only resources. |
 | Plugin emitter | `txbench install-plugin --target <host>` | Emits portable MCP and skill manifests for Claude Code, Codex, or generic MCP JSON hosts. |
 | Terminal workstation | `txbench tui` | Textual interface in Paper and Night palettes for inspecting datasets, contracts, and saved runs and managing isolated CLI subprocesses. |
-| Harbor adapter | `txbench.harbor_agent:TxBenchClaudeAgent`, `TxBenchCodexAgent` | Optional Harbor `BaseInstalledAgent` wrappers staging read-only bio-format recon (auto-detecting `cwd`, `/app`, `/workspace`, or `/root`) and `pharma_toolkit.py` in `/opt/txbench` without touching task workspaces. |
+| Harbor adapter | `txbench.harbor_agent:TxBenchClaudeAgent`, `TxBenchCodexAgent` | Optional Harbor `BaseInstalledAgent` wrappers staging read-only bio-format recon (auto-detecting `cwd`, `/app`, `/workspace`, or `/root`), `pharma_toolkit.py` in `/opt/txbench`, and an opt-in resumed post-run deliverable and requirement audit (instructing the solver to treat task inputs as read-only). |
 
 ## Synthetic suites
 

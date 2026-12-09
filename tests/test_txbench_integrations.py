@@ -866,6 +866,140 @@ class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ImportError):
                 harbor_agent.TxBenchCodexAgent(logs_dir=Path("/tmp"))
 
+    def test_post_audit_path_extraction_command_and_prompt(self):
+        prompt = (
+            "Read /app/data/mmc5.csv, Read /app/baseline/report.md, and inspect "
+            "https://example.com/very-long-org/very-long-repo/results/report.md. "
+            "Record doses 10/12.5 mg and describe mutation p.D538G. "
+            "Load /workspace/raw_data/counts.tsv, then write your complete trace to `/app/trace.md`, "
+            "your final answer to /app/answer.txt, and flagged rows to submission/flagged_rows.csv. "
+            "Do not create /app/cache.csv or modify /etc/hosts or ../escape.txt."
+        )
+        extracted = harbor_agent.extract_expected_output_paths(
+            prompt, explicit_paths=["/app/answer.txt", "/app/data/out.csv", "../bad.csv"]
+        )
+        self.assertEqual(
+            extracted,
+            ["/app/answer.txt", "/app/data/out.csv", "/app/trace.md", "submission/flagged_rows.csv"],
+        )
+
+        # Multi-path lists, bulleted lists (with blank line), noun 'input', and bare filenames after clear write cues.
+        self.assertEqual(
+            harbor_agent.extract_expected_output_paths(
+                "Write /app/corrected.mtx and /app/metrics.csv. Also write metrics.tsv.\n"
+                "Save results for each input to /app/out.csv.\n"
+                "Write these files:\n\n- /app/a.csv\n- /app/b.csv\n"
+            ),
+            ["/app/corrected.mtx", "/app/metrics.csv", "metrics.tsv", "/app/out.csv", "/app/a.csv", "/app/b.csv"],
+        )
+
+        # Input-only paths (even known basenames) must not be extracted as outputs.
+        self.assertEqual(
+            harbor_agent.extract_expected_output_paths(
+                "Read /workspace/raw/input.csv, inspect /root/matrix.mtx, and read /app/baseline/report.md."
+            ),
+            [],
+        )
+        self.assertEqual(
+            harbor_agent.extract_expected_output_paths(
+                "Load /root/counts.mtx.gz and write the denoised matrix to /root/corrected_matrix.mtx."
+            ),
+            ["/root/corrected_matrix.mtx"],
+        )
+
+        # Malformed, non-finite, or wrongly typed audit stdout fails closed.
+        self.assertIsNone(harbor_agent._parse_audit_stdout('{"txbench_post_audit": true, "missing_or_empty": [1]}'))
+        self.assertIsNone(harbor_agent._parse_audit_stdout('{"txbench_post_audit": true, "workspace_root": "/app"}'))
+        self.assertIsNone(
+            harbor_agent._parse_audit_stdout(
+                '{"txbench_post_audit": true, "workspace_root": "/app", "has_session": true, '
+                '"required_files": [{"path": "a.txt", "size_bytes": NaN}], "missing_or_empty": [], "workspace_files": []}'
+            )
+        )
+        self.assertIsNone(
+            harbor_agent._parse_audit_stdout(
+                '{"txbench_post_audit": true, "workspace_root": "/app", "has_session": true, '
+                '"required_files": [{"path": "a.txt", "size_bytes": "bad"}], "missing_or_empty": [], "workspace_files": []}'
+            )
+        )
+
+        # Execute the generated metadata-only audit command end-to-end against real files, symlinks, and sessions.
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp) / "workspace"
+            troot.mkdir()
+            (troot / "data").mkdir()
+            (troot / "data" / "secret_input.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+            (troot / "answer.txt").write_text("HR = 0.27 (95% CI 0.09-0.80)\n", encoding="utf-8")
+            (troot / "trace.md").write_text("   \n", encoding="utf-8")
+            (troot / "padded.json").write_text(" " * 5000 + '{"ok": true}\n', encoding="utf-8")
+            (troot / "real_target.csv").write_text("x\n1\n", encoding="utf-8")
+            (troot / "linked.csv").symlink_to(troot / "real_target.csv")
+            sess_dir = Path(tmp) / "agent_logs" / "sessions"
+            (sess_dir / "skills").mkdir(parents=True)
+            (sess_dir / "skills" / "examples.jsonl").write_text('{"skill": true}\n', encoding="utf-8")
+
+            cmd = harbor_agent._artifact_audit_command(
+                ["answer.txt", "padded.json"],
+                work_dir=None,
+                session_dir=str(sess_dir),
+                agent_kind="claude",
+                inferred_paths=["trace.md", "missing.csv", "linked.csv"],
+            )
+            proc = subprocess.run(cmd, shell=True, cwd=str(troot), capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = harbor_agent._parse_audit_stdout(proc.stdout)
+            self.assertIsNotNone(report)
+            # Relative paths resolve against cwd (troot), metadata only (no previews), >4KB padded file is non-empty.
+            self.assertEqual(Path(report["workspace_root"]).resolve(), troot.resolve())
+            self.assertEqual(report["missing_or_empty"], ["trace.md", "missing.csv"])
+            self.assertEqual(report["symlink_paths"], ["linked.csv"])
+            self.assertFalse(report["has_session"])
+            self.assertNotIn("HR = 0.27", proc.stdout)
+            self.assertEqual(
+                [f["path"] for f in report["workspace_files"]],
+                ["answer.txt", "padded.json", "real_target.csv", "trace.md"],
+            )
+
+            # Codex session probe also ignores skills/examples.jsonl until a real rollout jsonl exists.
+            cmd_codex = harbor_agent._artifact_audit_command(
+                ["answer.txt"], work_dir=None, session_dir=str(sess_dir), agent_kind="codex"
+            )
+            proc_codex_no = subprocess.run(cmd_codex, shell=True, cwd=str(troot), capture_output=True, text=True, timeout=15)
+            self.assertFalse(harbor_agent._parse_audit_stdout(proc_codex_no.stdout)["has_session"])
+
+            # Adding a real session transcript under projects/ (Claude) or sessions/ (Codex) flips has_session.
+            (sess_dir / "projects" / "-app").mkdir(parents=True)
+            (sess_dir / "projects" / "-app" / "turn1.jsonl").write_text('{"type":"init"}\n', encoding="utf-8")
+            proc2 = subprocess.run(cmd, shell=True, cwd=str(troot), capture_output=True, text=True, timeout=15)
+            self.assertTrue(harbor_agent._parse_audit_stdout(proc2.stdout)["has_session"])
+            proc_codex_yes = subprocess.run(cmd_codex, shell=True, cwd=str(troot), capture_output=True, text=True, timeout=15)
+            self.assertTrue(harbor_agent._parse_audit_stdout(proc_codex_yes.stdout)["has_session"])
+
+            resumed_prompt = harbor_agent.build_harbor_audit_prompt(
+                PROMPT,
+                audit_report=report,
+                required_paths=["answer.txt", "padded.json"],
+                inferred_paths=["trace.md", "missing.csv", "linked.csv"],
+                resumed=True,
+            )
+            self.assertIn("Possibly expected output files not yet written or empty: trace.md, missing.csv", resumed_prompt)
+            self.assertIn("Symlink deliverables (verify targets manually): linked.csv", resumed_prompt)
+            self.assertIn("Untrusted workspace file metadata", resumed_prompt)
+            self.assertIn("repeat the complete final formatted answer", resumed_prompt)
+            self.assertNotIn("Original task instruction:", resumed_prompt)
+
+            # Running audit command from '/' must never walk the filesystem root.
+            root_proc = subprocess.run(
+                harbor_agent._artifact_audit_command([], work_dir="/"),
+                shell=True,
+                cwd="/",
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(root_proc.returncode, 0, root_proc.stderr)
+            self.assertEqual(harbor_agent._parse_audit_stdout(root_proc.stdout)["workspace_files"], [])
+
     @unittest.skipUnless(harbor_agent.HAS_HARBOR, "harbor not installed")
     async def test_harbor_agents_configure_and_run_delegate_cleanly(self):
         from types import SimpleNamespace
@@ -893,6 +1027,10 @@ class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
                     async def upload_file(self, src, dst):
                         uploaded.append((Path(src).name, dst))
 
+                    async def exec(self, *, command, **kw):
+                        commands.append(("env", command))
+                        return SimpleNamespace(return_code=0, stdout="", stderr="")
+
                 async def fake_exec_root(env, *, command, **kw):
                     commands.append(("root", command))
                     return SimpleNamespace(return_code=0, stdout="", stderr="")
@@ -910,13 +1048,18 @@ class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
                 async def fake_base_run(self_agent, instruction, environment, context):
                     seen_instructions.append(instruction)
 
+                async def fake_install(self_agent, environment):
+                    commands.append(("install", "ok"))
+
                 env = FakeEnv()
                 with (
                     patch.object(agent, "exec_as_root", fake_exec_root),
                     patch.object(agent, "exec_as_agent", fake_exec_agent),
+                    patch.object(base_cls, "install", fake_install),
                     patch.object(base_cls, "run", fake_base_run),
                 ):
-                    await agent.configure(env)
+                    # Verify real Harbor lifecycle (setup stages once on both 0.25.0 and 0.28.0).
+                    await agent.setup(env)
                     self.assertEqual(
                         uploaded,
                         [
@@ -931,6 +1074,193 @@ class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('"total_files": 1', seen_instructions[0])
                     self.assertIn("pharma_toolkit", seen_instructions[0])
                     self.assertIn("Advisory checks", seen_instructions[0])
+
+    @unittest.skipUnless(harbor_agent.HAS_HARBOR, "harbor not installed")
+    async def test_harbor_post_audit_resumes_skips_and_cleans_secrets(self):
+        from types import SimpleNamespace
+        from harbor.agents.installed.claude_code import ClaudeCode
+        from harbor.agents.installed.codex import Codex
+
+        task_prompt = "Analyze /app/data/cohort.csv and write /app/trace.md and /app/answer.txt."
+        for cls, base_cls, expected_name in (
+            (harbor_agent.TxBenchClaudeAgent, ClaudeCode, "txbench-claude"),
+            (harbor_agent.TxBenchCodexAgent, Codex, "txbench-codex"),
+        ):
+            with self.subTest(agent=expected_name), tempfile.TemporaryDirectory() as tmp:
+                agent = cls(
+                    logs_dir=Path(tmp),
+                    model_name="anthropic/claude-sonnet-4-6" if base_cls is ClaudeCode else "openai/o3",
+                    enable_recon=True,
+                    enable_post_audit=True,
+                    audit_required_files="/app/extra.csv,/app/answer.txt",
+                    recon_dir="/app/data",
+                )
+                with self.assertRaises(ValueError):
+                    agent.acp_command()
+
+                agent._resume = True
+                agent._load = True
+                if hasattr(agent, "_continues_session"):
+                    agent._continues_session = True
+
+                exec_calls: list[tuple[str, str]] = []
+
+                async def fake_exec_agent(env, *, command, **kw):
+                    exec_calls.append(("agent", command))
+                    if "inspect_workspace" in command:
+                        return SimpleNamespace(
+                            return_code=0,
+                            stdout=json.dumps({"total_files": 1, "image_count": 0, "files": [], "recon_root": "/app/data"}),
+                            stderr="",
+                        )
+                    if "txbench_post_audit" in command:
+                        return SimpleNamespace(
+                            return_code=0,
+                            stdout=json.dumps(
+                                {
+                                    "txbench_post_audit": True,
+                                    "workspace_root": "/app",
+                                    "required_files": [
+                                        {"path": "/app/extra.csv", "explicit": True, "exists": False, "is_file": False, "is_symlink": False, "size_bytes": 0, "empty": True},
+                                        {"path": "/app/answer.txt", "explicit": True, "exists": True, "is_file": True, "is_symlink": False, "size_bytes": 24, "empty": False},
+                                    ],
+                                    "missing_or_empty": ["/app/extra.csv"],
+                                    "symlink_paths": [],
+                                    "workspace_files": [{"path": "answer.txt", "size_bytes": 24}],
+                                    "has_session": True,
+                                }
+                            ),
+                            stderr="",
+                        )
+                    return SimpleNamespace(return_code=0, stdout="", stderr="")
+
+                async def fake_exec_root(env, *, command, **kw):
+                    exec_calls.append(("root", command))
+                    return SimpleNamespace(return_code=0, stdout="", stderr="")
+
+                run_calls: list[tuple[str, bool, bool]] = []
+
+                async def fake_base_run(self_agent, instruction, environment, context):
+                    run_calls.append(
+                        (
+                            instruction,
+                            bool(getattr(self_agent, "_resume", False)),
+                            bool(getattr(self_agent, "_load", False)),
+                        )
+                    )
+                    if hasattr(self_agent, "_continues_session"):
+                        self_agent._continues_session = bool(self_agent._resume or self_agent._load)
+
+                with (
+                    patch.object(agent, "exec_as_agent", fake_exec_agent),
+                    patch.object(agent, "exec_as_root", fake_exec_root),
+                    patch.object(base_cls, "run", fake_base_run),
+                ):
+                    await agent.run(task_prompt, SimpleNamespace(), SimpleNamespace())
+                    self.assertEqual(len(run_calls), 2)
+                    self.assertTrue(run_calls[1][1])
+                    self.assertFalse(run_calls[1][2])
+                    self.assertIn("Missing or empty required output files: /app/extra.csv", run_calls[1][0])
+                    # Pass-1 stdout log archived before pass 2 overwrites it.
+                    self.assertTrue(any(".pass1." in cmd for who, cmd in exec_calls if who == "agent"))
+                    # Original _resume/_load/_continues_session restored cleanly.
+                    self.assertTrue(agent._resume)
+                    self.assertTrue(agent._load)
+                    if hasattr(agent, "_continues_session"):
+                        self.assertTrue(agent._continues_session)
+
+                # Probe failure or has_session=False must SKIP pass 2 (never launch a cold session).
+                for bad_probe_stdout in ("", '{"txbench_post_audit": true, "workspace_root": "/app", "required_files": [], "missing_or_empty": [], "symlink_paths": [], "workspace_files": [], "has_session": false}'):
+                    skip_calls = 0
+
+                    async def fake_exec_skip(env, *, command, **kw):
+                        if "inspect_workspace" in command:
+                            return SimpleNamespace(return_code=0, stdout=json.dumps({"total_files": 0, "files": []}), stderr="")
+                        return SimpleNamespace(return_code=0 if bad_probe_stdout else 1, stdout=bad_probe_stdout, stderr="")
+
+                    async def fake_run_skip(self_agent, instruction, environment, context):
+                        nonlocal skip_calls
+                        skip_calls += 1
+
+                    with (
+                        patch.object(agent, "exec_as_agent", fake_exec_skip),
+                        patch.object(base_cls, "run", fake_run_skip),
+                    ):
+                        await agent.run(task_prompt, SimpleNamespace(), SimpleNamespace())
+                        self.assertEqual(skip_calls, 1)
+
+                # Audit pass error triggers Codex secrets cleanup and Claude settings cleanup; failed Codex cleanup re-raises.
+                exec_calls.clear()
+                fail_calls = 0
+
+                async def fake_fail_second_run(self_agent, instruction, environment, context):
+                    nonlocal fail_calls
+                    fail_calls += 1
+                    if fail_calls == 2:
+                        raise RuntimeError("transient audit setup error")
+
+                from unittest.mock import PropertyMock
+
+                cfg_patch = (
+                    patch.object(cls, "config_source", new_callable=PropertyMock, return_value=Path(tmp) / "settings.json")
+                    if base_cls is ClaudeCode
+                    else patch.object(cls, "name", staticmethod(lambda: expected_name))
+                )
+                with (
+                    cfg_patch,
+                    patch.object(agent, "exec_as_agent", fake_exec_agent),
+                    patch.object(agent, "exec_as_root", fake_exec_root),
+                    patch.object(base_cls, "run", fake_fail_second_run),
+                ):
+                    await agent.run(task_prompt, SimpleNamespace(), SimpleNamespace())
+                    self.assertEqual(fail_calls, 2)
+                    if base_cls is Codex:
+                        self.assertTrue(any("rm -rf" in cmd for who, cmd in exec_calls if who == "root"))
+                    else:
+                        self.assertTrue(any("rm -rf" in cmd for who, cmd in exec_calls if who == "agent"))
+
+                # Cancellation during pass 2 still triggers secret cleanup and propagates CancelledError.
+                exec_calls.clear()
+                cancel_calls = 0
+
+                async def fake_cancel_second_run(self_agent, instruction, environment, context):
+                    nonlocal cancel_calls
+                    cancel_calls += 1
+                    if cancel_calls == 2:
+                        raise asyncio.CancelledError()
+
+                cfg_patch2 = (
+                    patch.object(cls, "config_source", new_callable=PropertyMock, return_value=Path(tmp) / "settings.json")
+                    if base_cls is ClaudeCode
+                    else patch.object(cls, "name", staticmethod(lambda: expected_name))
+                )
+                with (
+                    cfg_patch2,
+                    patch.object(agent, "exec_as_agent", fake_exec_agent),
+                    patch.object(agent, "exec_as_root", fake_exec_root),
+                    patch.object(base_cls, "run", fake_cancel_second_run),
+                ):
+                    with self.assertRaises(asyncio.CancelledError):
+                        await agent.run(task_prompt, SimpleNamespace(), SimpleNamespace())
+                    if base_cls is Codex:
+                        self.assertTrue(any("rm -rf" in cmd for who, cmd in exec_calls if who == "root"))
+                    else:
+                        self.assertTrue(any("rm -rf" in cmd for who, cmd in exec_calls if who == "agent"))
+
+                # Failed Codex credential cleanup must re-raise rather than leaving secrets behind.
+                if base_cls is Codex:
+                    fail_calls = 0
+
+                    async def fake_exec_root_fail(env, *, command, **kw):
+                        raise OSError("cleanup failed")
+
+                    with (
+                        patch.object(agent, "exec_as_agent", fake_exec_agent),
+                        patch.object(agent, "exec_as_root", fake_exec_root_fail),
+                        patch.object(base_cls, "run", fake_fail_second_run),
+                    ):
+                        with self.assertRaises(OSError):
+                            await agent.run(task_prompt, SimpleNamespace(), SimpleNamespace())
 
 
 if __name__ == "__main__":
