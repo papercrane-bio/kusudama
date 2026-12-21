@@ -26,3 +26,7 @@ kusudama run --prompt-file task.txt --data-dir ./data --backend claude --out run
 ```
 
 Run `kusudama tui` to inspect a dataset or open a saved run in the terminal. The [architecture guide](kusudama/ARCHITECTURE.md) describes the Python interface, supported model backends, and how Kusudama checks a run.
+
+## License
+
+Kusudama is available under the [MIT License](LICENSE).
