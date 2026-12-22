@@ -30,3 +30,7 @@ Run `kusudama tui` to inspect a dataset or open a saved run in the terminal. The
 ## License
 
 Kusudama is available under the [MIT License](LICENSE).
+
+<p align="center">
+  <a href="https://papercrane.bio"><img src="assets/papercrane.svg" width="172" alt="Papercrane"></a>
+</p>
